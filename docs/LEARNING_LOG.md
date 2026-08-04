@@ -12,7 +12,7 @@
 | 第 1 阶段 | 启动过程 | 已完成 | 2026-08-03 |
 | 第 2 阶段 | 网络与请求链路 | 已完成 | 2026-08-04 |
 | 第 3 阶段 | 命令框架 | 未开始 | - |
-| 第 4 阶段 | 存储模型与 RocksDB | 未开始 | - |
+| 第 4 阶段 | 存储模型与 RocksDB | 已完成 | 2026-08-04 |
 | 第 5 阶段 | 锁、事务与并发 | 未开始 | - |
 | 第 6 阶段 | 主从复制 | 未开始 | - |
 | 第 7 阶段 | Cluster、Gossip 与迁移 | 未开始 | - |
@@ -2034,3 +2034,659 @@ Session 表会撤销长期持有，但在途回调仍可能持有对象。等这
 现在已经知道结构化参数怎样到达 `Command::run()`。第 3 阶段可以选取 `SET` 和 `GET`，从命令框架继续向下追踪：key 怎样确定 chunk 和 KVStore，事务怎样创建，Record 怎样编码，RocksDB 怎样读写，以及结果怎样沿本阶段已经掌握的响应链路返回。
 
 下一阶段不需要重新研究 socket，只需把本阶段的 `PingCommand::run()` 替换成存储命令实现，沿新的业务分支继续向下。
+
+## 第 4 阶段：彻底理解存储模型与 RocksDB
+
+> 说明：本次按要求直接进行第 4 阶段，因此进度表中的第 3 阶段仍保持“未开始”。本阶段会借用少量 `SET`、`HSET` 等命令作为存储入口，但不把它们当作第 3 阶段的命令框架学习成果。
+
+### 4.1 本阶段真正要理解什么
+
+Tendis 与内存版 Redis 最核心的差别，不是“把 value 写进 RocksDB”这么简单。Redis 的一个逻辑对象，必须先被转换成一组可以排序、扫描、事务提交、复制和过期清理的二进制记录。
+
+本阶段围绕五个问题展开：
+
+1. 一个 Redis key 怎样定位到 chunk 和某个 KVStore。
+2. `RecordKey`、`RecordValue` 怎样把逻辑对象编码成 RocksDB key/value。
+3. String、Hash、List、Set、ZSet 分别需要多少类记录。
+4. `KVStore`、`Transaction`、`RocksKVStore`、RocksDB 四层怎样分工。
+5. 数据修改、TTL 索引和 binlog 怎样在一次提交中保持一致。
+
+### 4.2 阅读范围
+
+本阶段按计划阅读了：
+
+- `storage/record.h/.cpp`：Record 类型、二进制布局和编解码。
+- `storage/kvstore.h/.cpp`：存储、事务、Cursor 的抽象接口。
+- `storage/pessimistic.h/.cpp`：大 key 删除相关的悲观占用标记。
+- `storage/catalog.h/.cpp`：实例级系统元数据。
+- `storage/rocks/rocks_kvstore.h/.cpp`：RocksDB、事务、Column Family 和迭代器实现。
+- `storage/repllog.cpp`：复制日志记录。
+- `server/segment_manager.cpp`：key 到 chunk、KVStore 的定位。
+- `server/index_manager.cpp`：TTL 索引扫描和后台过期删除。
+- 五种数据结构命令文件：确认 meta/element 的真实使用方式。
+
+### 4.3 先建立完整存储路线图
+
+以一次普通写入为例，存储链路可以概括为：
+
+```text
+Redis key/value
+  -> CRC16 计算 slot/chunk
+  -> chunkId % kvStoreCount 选择 KVStore
+  -> 获取 key 锁
+  -> SessionCtx 创建或复用 Transaction
+  -> 构造 RecordKey + RecordValue
+  -> KVStore::setKV 做抽象层转发
+  -> RocksTxn::setKV 编码并加入修改集
+  -> 同时积累 repllog entry
+  -> Transaction::commit
+  -> 数据记录 + binlog 原子写入 RocksDB
+  -> WAL / MemTable
+  -> 后台 Flush 形成 SST
+  -> 后台 Compaction 整理层级
+```
+
+前半段解决“数据属于哪里、以什么格式表示”，后半段解决“怎样可靠地提交和持久化”。
+
+### 4.4 Redis DB、chunk、KVStore 和 RocksDB 的区别
+
+这四个概念不在同一层：
+
+| 概念 | 用途 | 当前学习实例中的数量 |
+| --- | --- | --- |
+| Redis DB | 客户端 `SELECT` 看到的逻辑命名空间 | 配置为 16 个 |
+| chunk/slot | key 哈希后的逻辑分片与迁移单位 | 16384 个 |
+| KVStore | 单进程内部的物理存储分片 | 10 个 |
+| RocksDB | 每个 KVStore 背后的存储引擎实例 | 每个 store 一个，另有 Catalog |
+
+同一个 Redis DB 的 key 会分散到多个 KVStore；不同 Redis DB 中同名 key 也能共存，因为 DBID 被编码进 RecordKey。绝不能把 `SELECT 3` 理解成选择编号 3 的 RocksDB。
+
+### 4.5 key 如何找到自己的 KVStore
+
+`SegmentMgrFnvHash64::getDbWithKeyLock()` 实际执行：
+
+```text
+chunkId = keyHashSlot(key) % 16384
+storeId = chunkId % kvStoreCount
+```
+
+`keyHashSlot()` 使用 Redis Cluster 的 CRC16 规则，并支持 `{...}` hash tag。虽然类名仍叫 `FnvHash64`，当前这条 key 路由路径不是按类名所暗示的 FNV64 计算，而是 Redis slot 算法。阅读旧项目时，函数实现通常比历史命名更可靠。
+
+chunkId 首先服务于集群路由和迁移；再对本机 KVStore 数取模，得到进程内部的 store。这样同一个 chunk 的所有相关记录必然进入同一个 KVStore，迁移时也容易按 chunk 前缀扫描。
+
+### 4.6 实测 key 分布
+
+本阶段使用隔离前缀写入五种对象，再正常关闭服务，用 `ldb_tendis` 检查 10 个 store：
+
+| key | 类型 | chunk/slot | store |
+| --- | --- | ---: | ---: |
+| `stage4:string` | String | 11042 | 2 |
+| `stage4:hash` | Hash | 324 | 4 |
+| `stage4:list` | List | 12713 | 3 |
+| `stage4:set` | Set | 12136 | 6 |
+| `stage4:zset` | ZSet | 8416 | 6 |
+
+每一行都满足 `store = chunk % 10`。Hash 和 ZSet 等复合对象的 meta 与所有 element 也在同一 store 内，否则单 store 事务无法原子更新整个对象。
+
+### 4.7 `Record` 是什么
+
+`Record` 只是 `RecordKey` 与 `RecordValue` 的组合。RocksDB 最终只看见两串二进制字节；类型、DB、TTL 和复合对象结构，都是 Tendis 自己定义的语义。
+
+可以把三者理解成：
+
+- `RecordKey`：这条记录属于谁、在有序空间排在哪里。
+- `RecordValue`：这条记录是什么类型、何时过期、携带什么内容。
+- `Record`：把二者放在一起，方便 Cursor 和编解码接口传递。
+
+自定义 Record 层使 Tendis 不依赖 RocksDB 理解 Redis。RocksDB 只需要提供有序 KV、事务、快照、迭代和持久化能力。
+
+### 4.8 RecordKey 的真实二进制布局
+
+源码顶部注释写成 `ChunkId + DBID + Type`，但当前 `encodePrefixPk()` 和 offset 常量的真实顺序是：
+
+```text
+ChunkId(4B, big-endian)
+Type(1B)
+DBID(4B, big-endian)
+PrimaryKey
+0x00 分隔字节
+Version(varint)
+SecondaryKey
+len(PrimaryKey)(反向保存的 varint)
+FormatVersion/Reserved(1B)
+```
+
+这是本阶段很重要的源码校验结论：文档注释可能滞后，分析磁盘格式必须以编码函数和测试为准。
+
+### 4.9 为什么 ChunkId 放在最前面
+
+RocksDB 的 key 按字节排序。使用大端序保存 chunkId 后，二进制字典序与无符号整数顺序一致，因此：
+
+- 同一个 chunk 的记录聚集在相邻范围。
+- slot/chunk 迁移可以用前缀和范围迭代。
+- 删除某个范围时可以构造明确的 begin/end。
+
+如果直接用小端序，整数 256 的首字节可能排在整数 1 前面，范围扫描将不再符合数字直觉。
+
+### 4.10 Type 为什么同时出现在 key 和 value
+
+key 中的 Type 决定物理排序和使用哪个扫描前缀；value 中的 Type 表示记录真实的逻辑类型。
+
+所有顶层用户数据，无论 String、Hash、List、Set 还是 ZSet，其 key 类型都会被 `getRealKeyType()` 归一为 `RT_DATA_META`，字符为 `D`。真正的 `RT_KV`、`RT_HASH_META` 等保存在 value 头部。
+
+这样做让所有顶层 key 共享一种物理 key 类型，`TYPE`、全库扫描和跨类型检查可以先读同一类 meta key，再由 value 判断真实数据类型。子元素仍使用各自的小写 element 类型。
+
+### 4.11 PrimaryKey 与 SecondaryKey
+
+PrimaryKey，简称 PK，就是客户端看到的 Redis key。SecondaryKey，简称 SK，用于一个复合对象内部定位元素：
+
+- Hash 的 SK 是 field。
+- Set 的 SK 是 member。
+- List 的 SK 是内部序号。
+- ZSet 根据记录类型保存 member 或跳表节点编号。
+- String 没有子元素，SK 为空。
+
+PK 长度放在 key 尾部，使 decode 可以从末端反向找出 PK 长度，进而在可变长 PK、SK 之间恢复边界。Version 和最后的格式版本字段则为未来格式演进或多版本记录预留空间；当前普通记录版本基本为 0。
+
+### 4.12 一个手工 RecordKey 编码示例
+
+构造以下逻辑字段：
+
+```text
+chunkId = 0x01020304
+dbId    = 5
+type    = RT_HASH_ELE，也就是字符 h
+PK      = user
+SK      = name
+version = 0
+```
+
+按照真实代码布局，十六进制为：
+
+```text
+01 02 03 04 | 68 | 00 00 00 05 | 75 73 65 72 | 00 | 00 |
+6e 61 6d 65 | 04 | 00
+```
+
+其中 `68` 是字符 `h`，第一个 `00` 是 PK 分隔符，后一个 `00` 是 version 0，`04` 是 PK 长度，最后 `00` 是当前格式版本。`RecordKey::decode()` 会恢复 chunk 0x01020304、DB 5、PK `user`、SK `name`，这与 `record_test` 检查的 encode/decode 往返契约一致。
+
+### 4.13 为什么使用 varint
+
+varint 把小整数压缩成更少字节。TTL、版本、CAS 和长度往往很小或为默认值，用固定 8 字节会让每条小记录都付出较高元数据成本。
+
+编码每 7 位使用一个字节，最高位表示后面是否还有内容。0 只需一个字节；较大时间戳使用更多字节。代价是不能直接按固定 offset 读取后续字段，必须顺序解码。
+
+### 4.14 RecordValue 的布局
+
+对于顶层数据记录，value 格式是：
+
+```text
+Type
+TTL
+Version
+VersionEP
+CAS
+PieceSize
+TotalSize
+UserValue
+```
+
+除 Type 外，其余头字段使用 varint。当前 Version 保留为 0；PieceSize、TotalSize 也主要是大 value 分片的预留能力。编码时对 `-1` 一类默认值加 1，使它变成 0，从而只占一个字节。
+
+对 element、binlog、TTL index 等非顶层值，这些 meta 字段没有业务意义，编码器写入固定最小头，再追加用户内容。
+
+### 4.15 TTL 保存的不是剩余秒数
+
+`RecordValue::_ttl` 保存绝对过期时间戳，单位是毫秒；0 表示永不过期。读取时只需比较当前时间与目标时间，不必每秒修改剩余时长。
+
+绝对时间方便重启恢复和多节点复制，但依赖系统时钟基本可靠。时钟大幅回拨或跳变可能影响过期判断，因此分布式存储部署仍需要时间同步。
+
+### 4.16 五种 Redis 类型到 Record 的映射
+
+| Redis 类型 | meta/data 记录 | element 记录 | N 个元素的大致记录数 |
+| --- | --- | --- | ---: |
+| String | `RT_DATA_META` key + `RT_KV` value | 无 | 1 |
+| Hash | `RT_HASH_META` value | `RT_HASH_ELE`，SK=field，value=field value | 1+N |
+| List | `RT_LIST_META` value | `RT_LIST_ELE`，SK=内部序号 | 1+N |
+| Set | `RT_SET_META` value | `RT_SET_ELE`，SK=member，value 通常为空 | 1+N |
+| ZSet | `RT_ZSET_META` value | `RT_ZSET_H_ELE` 加跳表 `RT_ZSET_S_ELE` | 通常约 2N+2 |
+
+若对象带 TTL，还可能增加一条独立 TTL index。大 key、TBitmap 等扩展类型还有额外记录，表格描述的是本阶段的普通五类对象。
+
+### 4.17 String 为什么只要一条记录
+
+String 没有 field/member 等子结构。PK 是 Redis key，value 用户区直接保存字符串内容，类型为 `RT_KV`，TTL 也在同一 value 头部。
+
+因此 `SET stage4:string hello` 在 `ldb_tendis` 中表现为：
+
+```text
+a 0 stage4:string 0 5 0
+```
+
+含义依次是 String、DB 0、key、无 TTL、value 长 5、无子元素。
+
+### 4.18 Hash 如何落入 RocksDB
+
+`HSET stage4:hash name Alice age 20` 产生：
+
+1. 一条顶层 meta：PK=`stage4:hash`，value 类型 `RT_HASH_META`，内容保存元素数量等元信息。
+2. 一条 field 记录：PK 相同，SK=`name`，value=`Alice`。
+3. 一条 field 记录：PK 相同，SK=`age`，value=`20`。
+
+meta 与两个 field 在同一事务内修改。读取单 field 可以直接构造完整 RecordKey 点查；`HGETALL` 则按 Hash element 的 PK 前缀创建 Cursor 顺序扫描。
+
+这也解释了为什么 Hash 元素数量不需要每次扫描计算：meta 中保存 count，但修改元素时必须同时更新 meta，事务原子性因此非常重要。
+
+### 4.19 List 为什么需要内部序号
+
+List element 的 SK 不是用户可见下标，而是一个很大的内部序列号。初始 head 和 tail 位于整数空间中部，向左 push 就减小 head，向右 push 就增大 tail。
+
+这样 LPUSH/RPUSH 不需要重写所有元素下标。RocksDB 按 key 排序，内部序号让元素保持顺序；meta 保存 head、tail，从而得到长度和两端位置。
+
+本次 RPUSH 两个元素的 binlog 显示 SK 为 `4611686018427387903` 和 `4611686018427387904`，正是围绕 `MAXSEQ/2` 分配的内部位置。
+
+### 4.20 Set 为什么把 member 放进 key
+
+Set 只关心成员是否存在，不需要为每个 member 保存业务 value。因此 member 直接作为 SK，RecordValue 用户区为空。
+
+`SISMEMBER` 可以构造 `(chunk, db, SET_ELE, key, member)` 做一次点查；`SMEMBERS` 使用前缀扫描。meta 保存 count 以及帮助跳过删除 tombstone 的扫描起点信息。
+
+这是“用有序 KV 表示集合”的典型方法：存在性由 key 是否存在表达。
+
+### 4.21 ZSet 为什么需要两套 element
+
+ZSet 同时要高效回答两类问题：
+
+- 给定 member，查 score。
+- 按 score 排序、范围扫描和求 rank。
+
+单一索引很难同时优化两种访问，所以 Tendis 保存：
+
+- `RT_ZSET_H_ELE`：member -> score，适合按 member 点查。
+- `RT_ZSET_S_ELE`：持久化跳表节点，支持按 score 排序和 rank。
+- `RT_ZSET_META`：跳表层数、元素数量和尾节点等。
+
+还会有一个跳表 head 节点。因此两个普通成员通常不只是三条记录，而是 meta、head、两个 member-score 映射和两个跳表节点，共约六条。
+
+空间放大是换取查询能力的代价。一次 ZADD 需要原子维护两套索引，否则可能出现 member 查得到但排行榜缺失的损坏状态。
+
+### 4.22 TTL index 为什么必要
+
+如果只把 TTL 放在 value 中，后台过期线程要找出所有已过期 key，就必须扫描全部用户数据。数据量大时成本不可接受。
+
+TTL index 把过期时间放入可排序 key，使用特殊的 chunk/DB 前缀。`IndexManager` 创建 `TTLIndexCursor`，只扫描截止当前时间的索引项，再调用统一的 `expireKeyIfNeeded()` 删除真实对象。
+
+因此 TTL 有两种作用：
+
+- value 内 TTL：点查时立即判断是否过期，保证用户不会读到逻辑过期数据。
+- TTL index：后台快速发现候选过期 key并回收磁盘空间。
+
+前者保证正确性，后者提升清理效率。
+
+### 4.23 为什么本次 Hash 出现 TTL index，而普通 String 未必有
+
+`needTTLIndex()` 对复合数据类型返回 true。复合对象可能含大量 element，后台索引能组织完整删除。
+
+普通 String 的 TTL 一般直接放在 RecordValue 中，不总是建立独立索引；在 Blob 等特定配置下可能用 `RT_KV_EXTRA` 保存额外 TTL 信息并建立索引。这是针对小 String 点查简单、Blob 清理复杂所做的策略差异。
+
+### 4.24 `KVStore` 是接口，不等于 RocksDB
+
+`KVStore` 定义 Tendis 需要的存储能力：创建事务、Record 读写、范围删除、Cursor、备份恢复、Compaction、统计和生命周期管理。
+
+上层命令依赖 `KVStore`，而不是直接调用 RocksDB API。这样做的价值是：
+
+- 命令只操作 `RecordKey/RecordValue`。
+- 事务模式变化被物理实现隐藏。
+- 测试可以围绕稳定接口编写。
+- Catalog 与普通 store 可以复用相同抽象。
+
+### 4.25 `Transaction` 的职责
+
+`Transaction` 表示一组需要共同提交或回滚的操作。接口既包含 get/set/del，也包含 Cursor、snapshot、binlog 和 commit/rollback。
+
+SessionCtx 按 KVStore ID 保存事务。同一命令多次请求同一 store 时复用同一个 Transaction；提交成功后从 map 中移除。跨多个 store 的 `commitAll()` 是依次提交，源码也明确记录可能出现 partial success，因此它不是分布式两阶段提交。
+
+单 key 和普通复合对象被路由到同一 store，正好避免大多数常用命令需要跨 RocksDB 原子事务。
+
+### 4.26 三种 RocksDB 事务模式
+
+代码支持：
+
+| 模式 | 类 | 基本思路 |
+| --- | --- | --- |
+| 0 | `RocksOptTxn` | RocksDB OptimisticTransaction，提交时检测冲突 |
+| 1 | `RocksPesTxn` | RocksDB TransactionDB 悲观事务 |
+| 2 | `RocksWBTxn` | `WriteBatchWithIndex` 收集修改后一次 Write |
+
+当前配置 `rocks-transaction-mode 2`，因此实际使用 `RocksWBTxn`。命令层已经有 key 锁，WriteBatch 模式可以减少 RocksDB 事务锁开销，但正确性依赖上层锁和路由约束。
+
+### 4.27 `WriteBatchWithIndex` 为什么不只是普通批量写
+
+普通 WriteBatch 能把多个修改原子提交，但读取时看不到尚未提交的 batch 内容。`WriteBatchWithIndex` 额外维护索引，`GetFromBatchAndDB()` 先看本批次修改，再看数据库。
+
+这保证同一事务内“先写后读”能看到自己的修改。Cursor 也通过 `NewIteratorWithBase()` 把 batch 视图与 RocksDB iterator 合并。
+
+`rollback()` 只需 Clear batch；`commit()` 调用 RocksDB `Write()` 一次写入整个 batch。
+
+### 4.28 一次 commit 内发生什么
+
+`RocksTxn::setKV()` 先把数据 Put 加入底层事务/batch，同时把 `REPL_OP_SET` 及 key、value、时间戳追加到内存中的 `_replLogValues`。
+
+commit 时：
+
+1. 如果有数据变更，分配 binlogId。
+2. 把本事务全部 repllog entry 编成一个 `ReplLogValueV2`。
+3. 将 binlog key/value 加入 binlog Column Family。
+4. 调用一次底层 Commit 或 Write。
+5. 成功后更新可见的事务/binlog 进度。
+6. 失败时返回可重试或内部错误，并完成事务状态清理。
+
+因此数据修改和对应 binlog 位于同一 RocksDB 原子写中。不会出现数据成功但复制日志缺失的正常提交结果。
+
+### 4.29 binlog 与 WAL 不是一回事
+
+这两个名字很容易混淆：
+
+- RocksDB WAL：存储引擎内部崩溃恢复日志，帮助 MemTable 数据在进程重启后恢复。
+- Tendis binlog/repllog：应用层复制日志，描述 SET/DEL 等 Record 变更，供从节点和迁移使用。
+
+WAL 面向单机存储恢复；binlog 面向 Tendis 节点之间的数据同步。一次提交可能同时导致 RocksDB 写 WAL，并在 RocksDB 中保存一条 Tendis binlog Record。
+
+### 4.30 Column Family 的真实使用方式
+
+当前 `binlog-using-defaultCF no`，每个普通 store 打开两个 Column Family：
+
+- `default`：用户 Record、TTL index、版本信息等数据。
+- `binlog_cf`：`RT_BINLOG` 复制日志。
+
+Column Family 共用一个 RocksDB 实例和 WAL，但拥有独立 MemTable、SST 和部分配置，可以分别扫描、Compaction 和统计。Catalog 没有普通数据复制日志需求，角色不同。
+
+若配置把 binlog 放回 default CF，代码会把 binlog 类型映射到默认 handle。`RT_BINLOG` 的类型字节为 0xFF，使它在同一有序空间靠右；Cursor 的“找最后 binlog”逻辑依赖这一约定，所以源码特别警告不能随意修改该字符。
+
+### 4.31 Snapshot 是什么
+
+Snapshot 固定一个一致的读取视图。创建后，即使其他事务继续提交，使用该 snapshot 的读取和 iterator 仍看到同一时间点的数据。
+
+普通单 key 命令依靠上层 key 锁，未必需要显式 snapshot；全量复制、迁移等长扫描必须使用 snapshot，否则遍历过程中数据不断变化，可能重复、遗漏或得到不一致组合。
+
+WriteBatch 模式的 snapshot 由 DB 获取并在事务析构时释放；事务自己的未提交修改仍通过 batch 索引叠加到基础视图上。
+
+### 4.32 Cursor 和 Iterator 的分层
+
+RocksDB Iterator 只返回原始二进制 key/value。`RocksKVCursor` 把它包装成 Tendis `Cursor`，再由 `BasicDataCursor`、`TTLIndexCursor`、`BinlogCursor`、`SlotCursor` 等限制类型和范围。
+
+上层因此可以表达“只扫某个 Hash 的 element”“只扫已经到期的 TTL”“只扫某个 slot”，不必在每条命令中重复二进制边界判断。
+
+`iterate_upper_bound` 给 RocksDB 一个右边界，能阻止 iterator 越过目标前缀继续扫描无关数据，是正确性和性能共同需要的约束。
+
+### 4.33 LSM Tree：写入为什么先快后慢
+
+RocksDB 使用 LSM Tree。简化流程是：
+
+1. 写入先进入 WAL，获得崩溃恢复能力。
+2. 同时进入内存 MemTable。
+3. MemTable 满后 Flush 成不可变 SST 文件。
+4. 后台 Compaction 把不同层 SST 合并，处理覆盖值和删除标记。
+
+因此一次命令返回成功通常不代表数据已经进入最终层级 SST，而是已满足当前 WriteOptions 和 WAL 的持久化承诺。后续 Flush/Compaction 会继续产生磁盘 IO。
+
+### 4.34 Tombstone 与 Compaction
+
+RocksDB 删除通常先写 tombstone，而不是立即从所有 SST 中擦除旧值。读取时 tombstone 遮住旧版本，Compaction 才逐步回收空间。
+
+这解释了：
+
+- 删除大量 key 后目录大小不一定立刻下降。
+- Set 扫描起点会考虑跳过大量旧 tombstone。
+- Tendis 提供范围删除、DeleteFilesInRange 和主动 Compaction 等不同工具。
+
+DeleteFilesInRange 可以快速删除完全落在范围内的 SST，但边界和原子性要求更复杂，不能等同于逐 key delete。
+
+### 4.35 Block Cache、Bloom Filter 与读放大
+
+SST 位于磁盘。Block Cache 缓存最近访问的数据块，本学习配置限制为 128 MB，避免 2 核 4 GB 服务器被默认大缓存挤爆。
+
+Bloom Filter 用较少内存快速判断“某个 key 大概率不存在”，减少无意义磁盘读取；它可能误判存在，但不会把真实存在误判为不存在。
+
+复合数据结构的一次命令可能点查 meta、点查或扫描 element，多次底层读取会形成读放大。缓存、Bloom、前缀布局和 iterator 上界都在降低这个成本。
+
+### 4.36 Catalog 存什么，为什么单独存在
+
+Catalog 使用一个独立 KVStore 保存系统元数据，而不是用户 Redis 数据，包括：
+
+- KVStore 数量、chunkSize、binlog 版本。
+- 每个 store 的模式和复制来源。
+- 复制进度和错误。
+- 集群节点、slot 与 epoch。
+- 迁移相关状态。
+
+Catalog 仍使用 `RecordKey(RT_META)` 和 JSON 形式的 RecordValue，并通过事务提交。它在普通 store 之前打开，因为这些元数据决定后续磁盘应怎样解释和组织。
+
+### 4.37 `pessimistic.*` 在本阶段的位置
+
+这里的 `PessimisticMgr` 不是 RocksDB 的 `RocksPesTxn`。它按 shard 保存一组正在进行悲观处理的 key，主要协助大 key 删除等流程避免并发冲突。
+
+两者名称相似但层级不同：前者是 Tendis 自己的占用标记管理，后者是 RocksDB TransactionDB 的事务模式。遇到 “pessimistic” 必须先看命名空间、成员类型和调用者。
+
+### 4.38 五种类型实际落盘观察
+
+使用以下逻辑数据进行实验：
+
+```text
+String: stage4:string = hello
+Hash:   stage4:hash = {name: Alice, age: 20}，并设置 TTL
+List:   stage4:list = [first, second]
+Set:    stage4:set = {red, blue}
+ZSet:   stage4:zset = {alice: 10, bob: 20}
+```
+
+服务正常关闭后，`ldb_tendis` 的 data CF 输出为：
+
+```text
+a 0 stage4:string 0 5 0
+L 0 stage4:list 0 0 2
+H 0 stage4:hash <绝对毫秒时间戳> 0 2
+Z 0 stage4:zset 0 0 2
+S 0 stage4:set 0 0 2
+```
+
+工具面向逻辑 meta 输出，所以它显示每个 Redis 对象一行，而不是把所有 element 原始记录逐行打印。元素数来自 meta 解码，不能据此误认为 Hash 在 RocksDB 中只有一条记录。
+
+### 4.39 binlog 实验告诉了我们什么
+
+`ldb_tendis --column_family=binlog_cf tscan --printlog` 显示：
+
+- SET 的一个事务包含一条 data set。
+- HSET 两个 field 的事务包含两个 element set 和一个 meta set。
+- RPUSH 两个元素包含两个 list element set 和一个 meta set。
+- PEXPIRE Hash 同时更新 TTL index 与 meta。
+- 每条 binlog 有 txnid、slot/chunk、时间戳和命令摘要。
+
+这动态验证了“一个 Redis 命令对应多条 Record 操作”，也验证这些操作被封装在一条事务级复制日志中。
+
+### 4.40 测试执行结果
+
+本阶段没有重新编译，直接使用已有 Debug 测试产物，避免 2 核 4 GB 机器出现编译内存峰值。
+
+验证结果：
+
+- `Record.MinRec`、`Record.Common` 通过；Common 完成 100 万次随机 Record 编解码往返。
+- `ReplRecordV2.Prefix`、`ReplRecordV2.Common` 通过；Common 的 100 万次随机检查耗时约 137 秒。
+- `TTLIndex.Prefix`、`VersionMeta.Compare`、`SetMetaValue.encode` 通过。
+- `RocksKVStore.BinlogRightMost` 通过，验证 binlog 排在目标有序空间末端的约定。
+- `RocksKVStore.WBCursorVisible` 通过，验证 batch 内修改对合并 Cursor 可见。
+- `RocksKVStore.WBCommon` 通过，验证当前 WriteBatch 事务基本读写与提交。
+
+完整 `record_test` 设了 180 秒资源保护上限；前述百万次 Record 和 ReplRecord 测试通过后，进入同样包含大量随机循环的 `ZSl.Common` 时达到总时限。我们随后使用已通过的快速 ZSet 元数据测试、RocksDB 测试和真实 ZADD 落盘实验交叉验证，没有为了跑测试提高并发或取消服务器保护。
+
+### 4.41 写操作失败时怎样回滚
+
+命令在 commit 前返回错误时，SessionCtx 最终可以调用 rollback：
+
+- WriteBatch 模式清空尚未提交的 batch。
+- RocksDB 事务模式调用底层 Rollback。
+- 事务标记为完成并从未提交集合中撤销。
+
+commit 若返回 Busy/TryAgain，会转换成 `ERR_COMMIT_RETRY`，部分命令在有限次数内重新创建事务尝试。其他 RocksDB 错误转成 Tendis Status；Corruption 在非强制恢复模式被视为严重一致性问题。
+
+回滚只能撤销当前 store 内尚未提交的事务。跨 store 逐个 commit 的操作依然可能部分成功，这是架构边界而不是 rollback 能自动解决的问题。
+
+### 4.42 数据可见性、持久性和复制进度不要混为一谈
+
+一次成功提交同时推进多个概念：
+
+- 对后续本地读取可见。
+- 按 RocksDB WriteOptions 写入 WAL/内存结构。
+- 对应 binlog 已原子保存。
+- Tendis 更新 highest visible binlog 进度。
+
+但“从节点已应用”是之后的复制事件；“已进入 SST”是之后的 Flush 事件；“旧版本空间已回收”是之后的 Compaction 事件。成功响应不代表所有后台阶段都已完成。
+
+### 4.43 函数中文速查
+
+| 函数 | 中文解释 |
+| --- | --- |
+| `keyHashSlot` | 按 Redis Cluster 规则计算 0～16383 slot |
+| `getDbWithKeyLock` | 定位 chunk/store 并取得对应 key 锁 |
+| `getKvStoreID` | 用 chunk 对 store 数取模 |
+| `getRealKeyType` | 把顶层逻辑类型归一为 `RT_DATA_META` key 类型 |
+| `RecordKey::encode` | 把路由、类型、PK/SK 编成有序二进制 key |
+| `RecordKey::decode` | 从二进制 key 恢复字段 |
+| `RecordValue::encode` | 编码类型、TTL、版本字段和用户内容 |
+| `RecordValue::decode` | 校验并恢复 value 字段 |
+| `prefixPk` | 构造扫描同一 PK 下元素的前缀 |
+| `suffixSubKey` | 构造 SK、PK 长度和格式版本后缀 |
+| `KVStore::createTransaction` | 创建该 store 的逻辑事务 |
+| `SessionCtx::createTransaction` | 按 store 缓存或复用当前会话事务 |
+| `RocksTxn::setKV` | 加入数据修改并积累复制日志 entry |
+| `RocksTxn::commit` | 写入事务级 binlog 并原子提交 |
+| `RocksWBTxn::get` | 合并读取 batch 中修改与数据库旧值 |
+| `createDataCursor` | 创建只遍历普通数据的 Cursor |
+| `createTTLIndexCursor` | 创建按过期时间扫描的 Cursor |
+| `SetSnapshot` | 固定一致读取视图 |
+| `updateTTLIndex` | 删除旧过期索引并写入新索引 |
+| `expireKeyIfNeeded` | 点查时判断过期，必要时删除对象 |
+| `compactRange` | 请求 RocksDB 合并指定范围 SST |
+
+### 4.44 对象和术语中文速查
+
+| 名称 | 中文理解 |
+| --- | --- |
+| Record | Tendis 自定义的一条逻辑存储记录 |
+| PK | PrimaryKey，客户端 Redis key |
+| SK | SecondaryKey，复合对象内部 field/member/序号 |
+| meta record | 保存对象类型、数量、边界、TTL 等总体信息 |
+| element record | 保存一个复合对象的具体元素 |
+| KVStore | Tendis 的存储能力接口与一个本地分片 |
+| RocksKVStore | 用 RocksDB 实现的 KVStore |
+| Transaction | 一组共同提交或回滚的操作 |
+| Column Family | 同一 RocksDB 内可独立配置和扫描的逻辑列族 |
+| WriteBatch | 一次原子提交的修改集合 |
+| WriteBatchWithIndex | 支持读到批内修改的 WriteBatch |
+| Snapshot | 固定时间点的一致读取视图 |
+| Iterator | RocksDB 原始有序迭代器 |
+| Cursor | Tendis 对 Iterator 的类型和范围包装 |
+| WAL | RocksDB 用于崩溃恢复的预写日志 |
+| binlog/repllog | Tendis 用于节点复制的应用层变更日志 |
+| MemTable | RocksDB 接收新写入的内存有序结构 |
+| SST | RocksDB 持久化的有序不可变文件 |
+| Flush | 把 MemTable 写成 SST |
+| Compaction | 合并 SST、整理层级并回收旧版本 |
+| tombstone | 表示删除、等待 Compaction 清理旧值的标记 |
+| Block Cache | 缓存 SST 数据块以减少磁盘读取 |
+| Bloom Filter | 快速判断 key 大概率不存在的概率结构 |
+| read amplification | 一次逻辑读取触发多次底层查找 |
+| write amplification | 一份逻辑数据因 WAL、Flush、Compaction 被多次写盘 |
+| space amplification | 旧版本和多索引让物理占用大于逻辑数据量 |
+
+### 4.45 推荐的源码复习顺序
+
+复习时围绕一个 Hash，而不是顺序通读整个 storage 目录：
+
+1. 从 HSET 中找到 metaRk、subRk 和 RecordValue。
+2. 进入 SegmentMgr，算清 chunk 和 store。
+3. 对照 `RecordKey::encodePrefixPk()` 手拆 key 字节。
+4. 对照 `RecordValue::encode()` 手拆 TTL 和 meta。
+5. 进入 `KVStore::setKV`，观察抽象边界。
+6. 进入 `RocksTxn::setKV`，确认数据修改和 repllog entry 同时积累。
+7. 进入 `RocksTxn::commit`，确认 binlog CF 与数据同批提交。
+8. 用 Cursor 反向理解 HGETALL 为什么能前缀扫描。
+9. 给 Hash 设置 TTL，跟踪 TTL index 和 IndexManager。
+
+每一层都回答：输入是什么、是否仍是逻辑对象、何时变成字节、修改何时真正提交。
+
+### 4.46 可以继续做的拓展实验
+
+#### Hash 原始字节实验
+
+在 `RecordKey::encode()` 结束处打印 `hexlify()`，分别观察 meta 和 field，确认两者 chunk/DB/PK 相同而 Type/SK 不同。
+
+#### 原子性断点实验
+
+在 `RocksTxn::commit()` 的 binlog Put 前后设置断点，提交前从另一连接读取，验证未提交修改不可见；提交后同时检查 data CF 与 binlog CF。
+
+#### Snapshot 实验
+
+创建 snapshot Cursor，另一连接持续修改数据，比较 snapshot Cursor 与普通新事务看到的集合。
+
+#### Compaction 实验
+
+反复覆盖和删除一批隔离 key，记录逻辑 key 数、SST 大小和 tombstone 指标，再执行指定范围 Compaction，观察空间不会在 delete 后立即释放。
+
+#### Hash tag 实验
+
+写入 `user:{42}:name` 和 `order:{42}:last`，验证不同完整 key 因 hash tag 相同而进入相同 chunk/store。
+
+### 4.47 本阶段关键结论
+
+- [x] Redis DB 是逻辑命名空间，不等于 KVStore。
+- [x] key 先通过 CRC16 得到 chunk，再由 chunk 对 store 数取模。
+- [x] RecordKey 当前真实布局是 ChunkId、Type、DBID，而不是顶部旧注释的顺序。
+- [x] 顶层五种数据的 key 类型统一为 `RT_DATA_META`，真实类型在 RecordValue 中。
+- [x] Hash/List/Set 使用一条 meta 加 N 条 element。
+- [x] ZSet 为 member 查分数和按分数排序维护两套 element 索引。
+- [x] TTL 同时依靠 value 内绝对时间和独立索引完成读时正确性与后台回收。
+- [x] KVStore 是抽象，RocksKVStore 是实现，Transaction 是原子修改边界。
+- [x] 当前实例使用 WriteBatchWithIndex 事务模式。
+- [x] 数据修改与 Tendis binlog 在同一次 RocksDB 写中提交。
+- [x] RocksDB WAL 与 Tendis binlog 用途不同。
+- [x] data 与 binlog 默认位于同一 RocksDB 的不同 Column Family。
+- [x] Snapshot 保证长扫描的一致视图，Cursor 封装类型和范围。
+- [x] 五种类型真实写盘、store 路由、TTL 和 binlog 已用 `ldb_tendis` 验证。
+- [x] Record 与当前 WriteBatch 核心测试已在低资源模式验证。
+
+### 4.48 完成本阶段后应该能回答
+
+#### 为什么不能直接用 Redis key 作为 RocksDB key？
+
+因为系统还要表达 chunk、DB、记录类型、复合对象子元素和版本，并支持按 chunk/类型/PK 范围扫描。裸 Redis key 无法提供这些结构化排序边界。
+
+#### 一个 Hash field 怎样落入 RocksDB？
+
+先由 Hash key 算出 chunk/store；同一事务写一条 Hash meta，并以 field 为 SK 写一条 `RT_HASH_ELE`。meta 保存总数等状态，element value 保存 field value，提交时还生成对应 binlog entry。
+
+#### 为什么 ZSet 一个成员需要两类 element？
+
+`member -> score` 支持点查，持久化跳表支持按 score 排序和 rank。两种索引优化不同访问模式，必须在同一事务保持一致。
+
+#### TTL index 是否决定读取时 key 过期？
+
+不是。读取以 RecordValue 内绝对 TTL 为准并可同步删除；TTL index 主要帮助后台快速找到过期候选并回收空间。
+
+#### commit 成功是否代表已经完成 Compaction？
+
+不是。成功表示当前事务按 WriteOptions 提交并可见；Flush、Compaction、从节点应用都是之后的独立阶段。
+
+#### binlog 为什么使用独立 Column Family？
+
+它与用户数据具有不同的扫描、保留、删除和 Compaction模式。独立 CF 便于分别管理，同时仍可借助同一 RocksDB WriteBatch 和 WAL 原子提交。
+
+#### 为什么跨多个 KVStore 很难保证整体原子性？
+
+每个 KVStore 是独立 RocksDB 和独立事务边界。`commitAll()` 只能逐个提交，没有两阶段提交协调器；前一个成功、后一个失败时可能部分成功，所以架构尽量让单 key 和复合对象落在同一 store。
+
+### 4.49 下一阶段衔接
+
+存储格式已经清楚后，第 5 阶段应专门研究锁、事务与并发：上层 key 锁怎样与三种 RocksDB 事务模式配合，读锁/写锁如何选择，复杂命令怎样排序获取多把锁，大 key 删除为什么需要额外悲观标记，以及 `ERR_COMMIT_RETRY` 在什么冲突下产生。
+
+届时可以继续复用本阶段的 Hash 写入案例，把关注点从“数据如何表示和落盘”转向“多个请求同时修改时如何保持这些记录一致”。
