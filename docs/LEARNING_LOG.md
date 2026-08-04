@@ -11,12 +11,12 @@
 | 第 0 阶段 | 环境、编译、运行与调试 | 已完成 | 2026-08-02 |
 | 第 1 阶段 | 启动过程 | 已完成 | 2026-08-03 |
 | 第 2 阶段 | 网络与请求链路 | 已完成 | 2026-08-04 |
-| 第 3 阶段 | 命令框架 | 未开始 | - |
+| 第 3 阶段 | 命令框架 | 已完成 | 2026-08-04 |
 | 第 4 阶段 | 存储模型与 RocksDB | 已完成 | 2026-08-04 |
-| 第 5 阶段 | 锁、事务与并发 | 未开始 | - |
-| 第 6 阶段 | 主从复制 | 未开始 | - |
-| 第 7 阶段 | Cluster、Gossip 与迁移 | 未开始 | - |
-| 第 8 阶段 | 测试、性能与源码修改 | 未开始 | - |
+| 第 5 阶段 | 锁、事务与并发 | 已完成 | 2026-08-04 |
+| 第 6 阶段 | 主从复制 | 已完成 | 2026-08-04 |
+| 第 7 阶段 | Cluster、Gossip 与迁移 | 已完成 | 2026-08-04 |
+| 第 8 阶段 | 测试、性能与源码修改 | 已完成 | 2026-08-04 |
 
 ---
 
@@ -2690,3 +2690,1159 @@ commit 若返回 Busy/TryAgain，会转换成 `ERR_COMMIT_RETRY`，部分命令�
 存储格式已经清楚后，第 5 阶段应专门研究锁、事务与并发：上层 key 锁怎样与三种 RocksDB 事务模式配合，读锁/写锁如何选择，复杂命令怎样排序获取多把锁，大 key 删除为什么需要额外悲观标记，以及 `ERR_COMMIT_RETRY` 在什么冲突下产生。
 
 届时可以继续复用本阶段的 Hash 写入案例，把关注点从“数据如何表示和落盘”转向“多个请求同时修改时如何保持这些记录一致”。
+
+## 第 3 阶段：命令框架与 SET/GET 完整流程
+
+> 本阶段在第 4 阶段之后补写，是为了把先前跳过的命令层补齐。编号仍按学习计划保留为第 3 阶段。
+
+### 3.1 命令层解决什么问题
+
+第 2 阶段已经把 RESP 字节解析成参数数组。命令层接过的是类似 `['set','name','Alice']` 的结构化参数，它需要完成四类工作：识别命令、执行公共规则、调用具体实现、把业务结果编码成 RESP。
+
+不要把一个命令只理解成 `run()`。完整命令包含元数据、公共框架和业务实现三部分：
+
+```text
+命令名与元数据
+  -> precheck 公共检查
+  -> runSessionCmd 统一执行外壳
+  -> 子类 run 业务逻辑
+  -> Expected/Status 结果
+  -> RESP 格式化
+```
+
+### 3.2 命令如何注册
+
+每个命令文件末尾通常定义一个全局静态对象，例如 `setCommand`、`getCommand`。进程启动加载 C++ 静态对象时，先执行 `Command` 基类构造函数，将小写命令名和对象地址放入 `commandMap()`。
+
+这意味着没有一个集中列出所有命令的巨大 switch。查找流程是字符串转小写后查哈希表，再通过虚函数调用实际子类的 `run()`。
+
+优点是扩展命令简单；缺点是注册时机比较隐蔽。第一次找“谁调用 SetCommand 构造函数”时可能找不到普通调用点，因为调用者是 C++ 运行时的静态初始化过程。
+
+### 3.3 一条命令有哪些元数据
+
+| 元数据 | 通俗解释 |
+| --- | --- |
+| `arity()` | 允许多少个参数，包含命令名本身 |
+| `firstkey()` | 第一个 key 在参数数组中的位置 |
+| `lastkey()` | 最后一个 key 的位置 |
+| `keystep()` | 多个 key 之间间隔几个参数 |
+| flags | 读写属性、权限、脚本、内存和集群行为 |
+
+正 arity 表示参数数必须完全相等；负 arity 表示至少达到绝对值。例如 SET 返回 -3，表示至少是 `SET key value`，后面还可以有 NX、XX、EX、PX。
+
+`firstkey/lastkey/keystep` 不是业务参数解析器，而是让框架在不理解每条命令语义的情况下找出 key，用于集群 slot 校验、多 key 判断和工具展示。SET 和 GET 都是 1、1、1，表示参数 1 是唯一 key。
+
+### 3.4 flags 怎么读
+
+flags 用短字符配置，再转换成位标志。常见含义：
+
+- `w`：写命令。
+- `r`：只读命令。
+- `m`：内存不足时拒绝或参与相关限制。
+- `a`：管理命令。
+- `s`：脚本中禁止执行。
+- `F`：预期快速完成。
+- 其他标志还控制 pubsub、loading、stale、monitor、asking 和跨 slot 等行为。
+
+SET 使用 `wm`，GET 使用 `rF`。flags 不是性能注释，它会改变权限、路由和运行条件。
+
+### 3.5 公共检查 `precheck()`
+
+请求进入具体 `run()` 前，框架统一检查：
+
+1. 命令是否存在。
+2. 参数数量是否满足 arity。
+3. ServerEntry 和 SessionCtx 是否有效。
+4. 配置 requirepass 时是否认证。
+5. 扩展协议和管理命令是否允许。
+6. 命令属性是否满足当前服务状态。
+
+公共规则集中后，SET 不需要自己再查认证，GET 也不用自己构造 unknown command 错误。
+
+### 3.6 `runSessionCmd()` 是执行模板
+
+它记录调用次数和耗时，设置请求摘要，调用虚函数 `run()`，并用 ScopeGuard 保证退出时清理请求上下文、生成慢日志和延迟统计。
+
+“模板”在这里不是 C++ template 语法，而是固定执行步骤。业务命令只填中间的变化部分，观测和清理由外壳统一完成。
+
+### 3.7 SET 参数解析
+
+SET 至少接收 key 和 value，还支持：
+
+- NX：仅当 key 不存在时写入。
+- XX：仅当 key 已存在时写入。
+- EX 秒数：设置秒级 TTL，内部转毫秒。
+- PX 毫秒数：直接设置毫秒 TTL。
+
+解析阶段检查未知选项、缺少时间值、非整数、溢出和非正 TTL。语法错误在触碰存储前返回。
+
+### 3.8 SET 完整调用链
+
+```text
+SetCommand::run
+  -> parse NX/XX/EX/PX
+  -> SegmentMgr::getDbWithKeyLock(LOCK_X)
+  -> CRC16 得到 chunk，chunk % storeCount 得到 KVStore
+  -> SessionCtx::createTransaction
+  -> 构造 RecordKey(RT_KV)
+  -> 构造 RecordValue(value, absoluteTTL)
+  -> setGeneric
+  -> 检查 NX/XX、旧类型和旧值
+  -> KVStore::setKV
+  -> SessionCtx::commitTransaction
+  -> RocksTxn::commit
+  -> 返回 +OK 或 null
+```
+
+LOCK_X 是排他锁，保证另一个线程不能同时修改同一 key。普通 SET 完全覆盖旧 String，所以不必先调用惰性过期函数；但 NX/XX 和类型检查仍需要读旧状态。
+
+### 3.9 `setGeneric()` 为什么存在
+
+SET、SETEX、PSETEX、SETNX 和部分内部命令共享“检查旧值、决定是否写、更新 TTL、提交”的核心流程。提取 generic 函数能减少重复，又允许调用者传入 flags、成功回复、失败回复和是否立即提交。
+
+它会根据 NX/XX 决定中止或继续；需要时检查旧 key 类型；写入新 Record；按参数决定在函数内提交。提交遇到 `ERR_COMMIT_RETRY` 时，外层做有限次数重试。
+
+### 3.10 TTL 在 SET 中怎样产生
+
+客户端传的是相对时长，SET 在执行时计算：
+
+```text
+absoluteTTL = msSinceEpoch() + duration
+```
+
+然后把绝对毫秒时间放入 RecordValue。0 表示永久。覆盖 key 而没有 EX/PX 时，新 RecordValue TTL 为 0，因此旧 TTL 被清除，这符合 Redis SET 语义。
+
+### 3.11 GET 完整调用链
+
+```text
+GetCommand::run
+  -> GetGenericCmd::run
+  -> expireKeyIfNeeded(key, RT_KV)
+  -> 定位 store 并取得读锁
+  -> 创建独立事务
+  -> 读取顶层 Record
+  -> 比较绝对 TTL
+  -> 未过期：返回 UserValue
+  -> 已过期：删除 key 后按不存在处理
+  -> fmtBulk 或 fmtNull
+```
+
+GET 不只是一次 RocksDB Get。它必须把“物理存在但逻辑过期”转换成“客户端看来不存在”。这称为惰性过期：访问 key 时顺便完成正确性判断和清理。
+
+### 3.12 为什么过期检查会自己创建事务
+
+`expireKeyIfNeeded()` 既可能只读，也可能发现过期后删除数据和 TTL index。源码选择在函数内部创建并提交事务，避免调用者必须处理“读操作突然变成写操作”的大量重复代码。
+
+代价是控制流不完全直观，也不能随意把外部事务传进去。读源码看到 GET 时，必须继续进入这个函数才能理解真实 IO 和锁行为。
+
+### 3.13 key 不存在、过期和类型错误的区别
+
+- 不存在：存储返回 `ERR_NOTFOUND`，GET 格式化为 RESP null。
+- 已过期：删除后返回 `ERR_EXPIRED`，GET 同样格式化为 null。
+- 类型不匹配：返回 `ERR_WRONG_TYPE`，一般成为 RESP error。
+
+GET 对项目扩展 TBitmap 有一个额外兼容分支：普通 String 类型不匹配时尝试读取 bitmap 表示。学习主线时先记住普通错误语义，再看扩展。
+
+### 3.14 结果如何变成 RESP
+
+Command 提供统一格式化函数：
+
+| 函数 | RESP 含义 | 示例 |
+| --- | --- | --- |
+| `fmtOK()` | simple string | `+OK\r\n` |
+| `fmtBulk(s)` | bulk string | `$5\r\nhello\r\n` |
+| `fmtNull()` | null bulk | `$-1\r\n` |
+| `fmtLongLong(n)` | integer | `:2\r\n` |
+| `fmtMultiBulkLen(n)` | array 开头 | `*2\r\n` |
+
+业务层返回的 `Expected<string>` 中，成功字符串通常已经是完整 RESP；错误 Status 由上层转换成统一 error reply，再交给 NetSession 发送。
+
+### 3.15 DEL 与多 key 命令
+
+DEL 先按固定顺序获取所有 key 的锁，再逐 key 定位 store、建立事务和删除 meta/element。最后对 SessionCtx 中涉及的事务执行 `commitAll()`。
+
+同一 store 内修改是一个 RocksDB 原子事务；跨 store 时是顺序提交，源码明确承认失败可能造成 partial success。这是 Tendis 本地多分片架构的重要边界。
+
+### 3.16 复杂数据结构命令的共同骨架
+
+Hash/List/Set/ZSet 的命令大多遵循：
+
+```text
+定位 key + 取得锁
+  -> expireKeyIfNeeded 读取 meta
+  -> 检查真实类型
+  -> decode meta
+  -> 创建/读取/删除 element Record
+  -> 更新 meta count/head/tail/skiplist
+  -> 同一 Transaction 提交
+```
+
+不同之处主要是 SK 和 meta 内容。掌握这个骨架后，不需要把几千行命令实现逐行背下来。
+
+### 3.17 MULTI/EXEC 的特别之处
+
+本版本源码测试明确说明：它的 MULTI/EXEC 行为与标准 Redis 不完全相同，MULTI 与 EXEC 之间的命令会立即执行，而不是先排进队列到 EXEC 时统一执行。
+
+MULTI 主要设置 Session 标志和扩展版本上下文；EXEC 校验状态并结束。学习或兼容性测试时不能直接套用 Redis “QUEUED” 心智模型，必须以当前实现和测试为准。
+
+### 3.18 函数和对象中文速查
+
+| 名称 | 中文解释 |
+| --- | --- |
+| `Command` | 所有命令共同接口和公共执行框架 |
+| `commandMap` | 命令名到命令对象的注册表 |
+| `precheck` | 执行业务前的统一门卫 |
+| `runSessionCmd` | 统计、清理、错误处理和 run 的外壳 |
+| `arity` | 参数数量规则 |
+| `firstkey/lastkey/keystep` | 从参数中识别 key 的位置规则 |
+| `SetParams` | SET 解析后的 key/value/选项结构 |
+| `setGeneric` | 多种 SET 类命令共享的写入流程 |
+| `GetGenericCmd` | GET 类只读命令共享的读取流程 |
+| `expireKeyIfNeeded` | 读取并处理逻辑过期 key |
+| `fmtBulk/fmtNull` | 把业务结果编码成 RESP |
+| `ERR_COMMIT_RETRY` | 提交冲突，允许有限重试 |
+
+### 3.19 本阶段关键结论
+
+- [x] 命令通过静态对象注册表和虚函数分派。
+- [x] 元数据让通用框架能识别参数数量、key 和命令属性。
+- [x] SET 的 TTL 从相对时长转换成绝对毫秒时间戳。
+- [x] SET 取得排他锁，构造 Record，并在有限冲突下重试。
+- [x] GET 会执行惰性过期检查，不是简单 RocksDB Get。
+- [x] RESP 格式由统一 helper 生成。
+- [x] 复合类型遵循 meta + element + transaction 的共同骨架。
+- [x] 跨 KVStore 的 commitAll 可能部分成功。
+- [x] 当前 MULTI/EXEC 不应直接按标准 Redis 排队模型理解。
+
+### 3.20 完成本阶段后应该能回答
+
+#### SET 为什么需要 firstkey 等信息，run 里不是已经知道 key 吗？
+
+run 确实知道，但集群路由、权限、调试工具和多 key 校验需要在不理解业务代码的通用层提前找到 key。
+
+#### GET 遇到磁盘上仍存在的过期值会怎样？
+
+先比较 RecordValue 中绝对 TTL；若已过期，则在事务中删除记录，最终向客户端返回 null。
+
+#### NX 失败为什么不是错误？
+
+条件不满足属于正常业务结果，因此返回 null/零一类协议值；语法非法、类型错误或存储失败才是 error。
+
+#### 一个命令什么时候真正完成？
+
+业务 Record 修改并不等于完成；事务 commit 成功、结果编码成 RESP 并交给 Session 后，命令层才完成。网络真正发完则是第 2 阶段写回调的责任。
+
+### 3.21 下一阶段衔接
+
+命令流程和存储布局现在已经闭合。第 5 阶段要回答：两个 executor 同时执行这些流程时，为什么不会把同一个 Hash 的 meta 和 element 写乱，以及多 key 命令为什么必须谨慎安排加锁顺序。
+
+## 第 5 阶段：锁、事务与并发
+
+### 5.1 先分清锁和事务
+
+锁回答“现在谁可以操作”，事务回答“一组修改是否共同成功”。两者不能互相替代：只有事务而没有上层 key 锁，两个业务流程可能根据同一旧 meta 各自计算新值；只有锁而没有事务，进程崩溃或底层写失败时可能只写入一半 Record。
+
+Tendis 的普通写路径是：
+
+```text
+先取得层级锁
+  -> 在锁保护下读取旧状态
+  -> 在 Transaction 中积累修改
+  -> commit 原子提交
+  -> RAII 释放锁
+```
+
+### 5.2 多粒度锁的层级
+
+锁层次为：
+
+```text
+stores（全部存储）
+  -> store_N
+      -> chunk_N
+          -> key_x
+```
+
+日常单 key 命令通常最终锁 key，并自动在父级取得意向锁。Flush、迁移、备份或管理操作可能需要 chunk、store 甚至全部 stores 的更大范围锁。
+
+多粒度锁的目的，是让小操作可以并行，同时允许管理操作安全地封锁大范围。如果系统只有一把全局锁，正确但吞吐很差；如果只有 key 锁，大范围操作无法知道下面是否仍有人工作。
+
+### 5.3 四种主要锁模式
+
+| 模式 | 含义 | 常见用途 |
+| --- | --- | --- |
+| IS | intention shared，下面准备读 | key 读锁的父级 |
+| IX | intention exclusive，下面准备写 | key 写锁的父级 |
+| S | shared，当前目标整体共享读 | 扫描/只读管理 |
+| X | exclusive，当前目标整体独占 | 写 key、封锁 store/chunk |
+
+意向锁不是“较弱的 key 锁”，而是贴在父节点上的告示。某 key 取得 X 时，chunk 和 store 路径取得 IX；管理线程想给整个 chunk 加 S/X 时，就能在父层发现下面已有写者。
+
+### 5.4 冲突关系
+
+- IS 只与 X 冲突。
+- IX 与 S、X 冲突。
+- S 与 IX、X 冲突。
+- X 与 IS、IX、S、X 全部冲突。
+
+两个不同 key 的写锁目标不同，它们的父级 IX 可以兼容，所以能够并发；同一 key 的两个 X 必须排队。
+
+### 5.5 `KeyLock` 怎样自动取得父锁
+
+构造 KeyLock 时先构造 ChunkLock；ChunkLock 又先构造 StoreLock。目标 key 需要 S 时父级使用 IS，需要 X 时父级使用 IX。任何父级失败，子锁不会继续成功。
+
+锁对象进入 SessionCtx 的 lock 列表，同时记录当前正在等待的 store/chunk/key，便于诊断慢请求。析构时 `ILock` 自动 unlock 并从 SessionCtx 移除，这就是 RAII 在并发控制中的价值。
+
+### 5.6 锁管理器怎样排队
+
+`MGLockMgr` 按目标字符串哈希到多个 shard，每个 shard 有 mutex 和目标到调度上下文的 map。这样不同目标的锁管理操作不必争用一把中央 mutex。
+
+同一目标中，兼容且前面无人等待的锁可立即进入 running；一旦已有等待者，后来的请求也排到 pending。释放时从队首按兼容关系唤醒，遇到第一个冲突就停止，避免新兼容读者不停插队导致写者饿死。
+
+### 5.7 超时不是死循环
+
+锁等待受 `lockWaitTimeOut` 控制。超时返回 `ERR_LOCK_TIMEOUT`，并打印目标、模式、线程和当前锁列表。Session 记录的 waitlock 信息能帮助判断谁在等哪把锁。
+
+超时是保护机制，不是死锁的根本解决方案。真正避免死锁仍依赖统一加锁顺序和不在持锁期间做无边界阻塞操作。
+
+### 5.8 多 key 命令如何避免死锁
+
+假设线程 A 先锁 key1 再等 key2，线程 B 先锁 key2 再等 key1，就形成环路。`getAllKeysLocked()` 在加锁前统一整理：
+
+```text
+KVStore ID 从小到大
+  -> 同 store 内 chunkId 从小到大
+  -> 同 chunk 内 key 名从小到大
+```
+
+所有请求遵守同一全序，等待图就很难形成环。重复 key 还能由 SessionCtx 的“已由我持有”检查避免自锁。
+
+### 5.9 为什么路由检查放在锁后再确认
+
+迁移可能在命令计算 slot 所属节点后立即完成。如果先判断归属、再慢慢等锁，得到的节点信息可能过期。因此多 key 流程取得相关锁后再次执行 cluster redirect 检查，锁住数据状态与路由判断之间的窗口。
+
+这是典型 TOCTOU 问题：检查时正确，不代表使用时仍正确。解决方式是让检查与使用共享同一同步边界。
+
+### 5.10 SessionCtx 如何管理事务
+
+SessionCtx 用 KVStore ID 到 `unique_ptr<Transaction>` 的 map 保存当前请求事务。同一 store 再次请求事务时复用；单事务成功 commit 后从 map 删除。
+
+错误路径调用 rollback，Session 清理也会 `rollbackAll()`。这防止早退时遗留未完成 batch。事务对象本身的 `_done` 防止重复 commit/rollback。
+
+### 5.11 单 key 与多 store 的原子性边界
+
+一个逻辑 key 的 meta 和 element 固定在同一 chunk/store，所以 Hash、List、Set、ZSet 的常规单 key操作可以由一个 RocksDB 事务原子提交。
+
+跨 store 的 MSET、DEL、RENAME 类流程只能逐 store `commitAll()`。如果第一个 store 成功、第二个失败，已成功的无法由普通 rollback 撤销。源码会记录 partial success，这不是全局 ACID 事务。
+
+设计层面通过 hash tag、同 slot 限制和尽量单 store 路由减少这种情况，而不是凭空提供分布式事务。
+
+### 5.12 三种事务模式与锁的配合
+
+- OptimisticTransaction：提交时发现冲突，返回 retry。
+- Pessimistic TransactionDB：底层也获取事务锁。
+- WriteBatchWithIndex：主要依赖 Tendis 上层锁，提交时一次 Write。
+
+当前模式 2 使用 WriteBatch。即使 RocksDB batch 原子，上层 key 锁仍不可少，因为“读旧值、计算新 meta、生成多条修改”整个业务过程需要隔离。
+
+### 5.13 `ERR_COMMIT_RETRY`
+
+底层提交返回 Busy/TryAgain 时映射成 `ERR_COMMIT_RETRY`。支持重试的命令会重新执行有限次数。
+
+正确重试必须重新读取状态、重新计算结果，不能只对旧 batch 重放。例如 INCR 若旧值已变化，必须以新值重新加一。重试次数必须有限，否则持续竞争会让请求永不返回。
+
+### 5.14 大 key 删除为什么特殊
+
+小复合对象可以逐 element delete 后一次事务提交。大 key 若包含几十万元素，把全部 tombstone 和 binlog 塞入一个事务会占用大量内存并产生巨大延迟。
+
+代码根据元素阈值选择范围删除/悲观流程，并用 `PessimisticMgr` 标记正在特殊处理的 key，防止普通修改与大范围清理交叉。它与 RocksDB 的悲观事务类不是同一个概念。
+
+### 5.15 MULTI/EXEC 与存储事务
+
+标准 Redis MULTI 常被理解为命令队列，但当前 Tendis 测试明确说明中间命令立即执行。MULTI 设置 Session 标志，EXEC 做版本校验、清标志并返回 OK。
+
+所以不能说“MULTI 自动把多个命令包进一个 RocksDB Transaction”。真正的存储事务通常由具体命令通过 SessionCtx 创建和提交。
+
+### 5.16 并发修改同一个 Hash 的例子
+
+两个 HSET 同时修改不同 field，也都要更新同一 meta count。没有 key 锁时，两者可能都读到 count=10，各自写 11，最终真实 element 有 12 个而 meta 写成 11。
+
+有 key X 锁后，第二个请求等第一个提交和释放；它读到 count=11，再写 12。Transaction 同时保证 field 与 meta 要么一起出现，要么都不出现。
+
+### 5.17 测试验证
+
+本阶段直接运行已有 `mgl_test`，6 个测试全部通过，覆盖冲突表、不同目标、多线程等待和 starvation 场景，总耗时约 4 秒。第一次执行 `lock_test` 时过滤器与真实 suite 名称不匹配，只运行了 0 项；发现后先用 `--gtest_list_tests` 确认真正名称，再完整运行 `lock_test`。最终 13 项全部通过，总耗时约 65 秒，覆盖父子锁、key/chunk/store 冲突、等待超时和重复 store 锁等场景。
+
+### 5.18 函数与对象中文速查
+
+| 名称 | 中文解释 |
+| --- | --- |
+| `MGLockMgr` | 多粒度锁的全局调度器 |
+| `LockSchedCtx` | 某个目标的运行/等待队列 |
+| `StoresLock` | 全部 store 层级锁 |
+| `StoreLock` | 单个 KVStore 层级锁 |
+| `ChunkLock` | 单个 chunk 层级锁 |
+| `KeyLock` | 单个 Redis key 锁 |
+| `getParentMode` | 将 S/X 转成父级 IS/IX |
+| `getAllKeysLocked` | 排序并一次取得多 key 锁 |
+| `commitTransaction` | 提交一个 store 事务并移除它 |
+| `commitAll` | 顺序提交 Session 中所有 store 事务 |
+| `rollbackAll` | 回滚尚未提交事务 |
+| starvation | 某请求长期被后来者插队而得不到锁 |
+| deadlock | 多个请求循环等待彼此持有的资源 |
+| isolation | 并发事务彼此看到数据的规则 |
+| atomicity | 一组修改整体成功或整体失败 |
+
+### 5.19 本阶段关键结论
+
+- [x] 锁保护业务计算过程，事务保护修改集合原子提交。
+- [x] 层级是 stores/store/chunk/key，子锁自动取得父级意向锁。
+- [x] 不同 key 写入可以并行，同 key 写入必须串行。
+- [x] 多 key 按 store、chunk、key 固定顺序加锁以避免死锁。
+- [x] pending 队列采用公平策略避免写者饿死。
+- [x] 锁和事务都使用 RAII/清理路径防止泄漏。
+- [x] 单 store 有原子事务，跨 store commitAll 不保证全局原子。
+- [x] 当前 MULTI/EXEC 不等于一个跨命令 RocksDB 事务。
+
+### 5.20 下一阶段衔接
+
+本地并发一致性解决后，第 6 阶段研究同一份数据怎样到达另一台节点：本地事务提交时生成什么日志，从节点怎样先获得快照，再持续重放增量变化。
+
+## 第 6 阶段：主从复制
+
+### 6.1 复制解决什么问题
+
+单机事务只能保证一台机器内的数据。主从复制把主节点已经提交的变化传到从节点，用于故障切换、只读副本和数据冗余。
+
+复制必须同时解决两个阶段：
+
+- 全量同步：从节点没有可衔接基础时，复制一个一致的完整存储快照。
+- 增量同步：从某个 binlog 位置起，持续应用之后的变化。
+
+只做全量成本太高，只做增量又要求双方拥有共同历史，因此两者必须衔接。
+
+### 6.2 每个 KVStore 独立复制
+
+一个实例有多个 KVStore，每个 store 有自己的 RocksDB、binlog 序列和复制状态。StoreMeta 保存源主机、端口、源 storeId、已应用 binlogId 和 ReplState。
+
+所以“节点已同步”是多个 store 状态的汇总。排障时不能只看总 offset，要检查是否某个 store 单独落后或报错。
+
+### 6.3 写入如何生成 binlog
+
+第 4 阶段已经看到：每次 `setKV/delKV` 除了修改数据，还把操作、时间戳、Record key/value 加入 `_replLogValues`。commit 时分配 binlogId，把本事务全部 entry 编成一个 ReplLogValueV2，并和数据在同一次 RocksDB 原子写中提交。
+
+这提供一个关键不变量：客户端看见成功的数据一定有对应可复制日志；没有成功提交的修改也不会留下有效 binlog。
+
+### 6.4 binlogId 表示什么
+
+binlogId 是某个 store 内单调递增的复制位置。代码约定 `binlogPos` 表示“已经应用的最大 ID”，不是“下一条待应用 ID”。因此增量发送通常从 `binlogPos + 1` 开始。
+
+这个定义必须统一，否则断线重连时容易重复一条或漏一条。重复在幂等不足时危险，漏一条会直接造成数据不一致。
+
+### 6.5 从节点状态机
+
+```text
+REPL_NONE
+  -> REPL_CONNECT
+  -> REPL_TRANSFER
+  -> REPL_CONNECTED
+  -> 网络/应用错误时 REPL_ERR
+  -> 调度器重试增量或重新全量
+```
+
+- NONE：没有复制源。
+- CONNECT：准备连接、认证并请求初始同步。
+- TRANSFER：正在接收物理备份文件。
+- CONNECTED：基础数据就绪，持续同步 binlog。
+- ERR：最近增量同步出错，等待恢复。
+
+TRANSFER 不持久化。进程在文件传输中崩溃，重启后回 CONNECT 重新开始，避免把半份快照误认为可用数据库。
+
+### 6.6 ReplManager 的两个视角
+
+源码使用 MPov 和 SPov：
+
+- MPov（master point of view）：主节点为哪些从节点提供全量/增量、它们推进到哪里。
+- SPov（slave point of view）：本节点每个 store 从谁同步、当前处于什么状态。
+
+同一个 ReplManager 同时包含这两类状态，因为一个节点可以对上游是从、对下游又是主。
+
+### 6.7 全量同步时序
+
+```text
+从节点 REPL_CONNECT
+  -> 建立 BlockingTcpClient 并认证
+  -> 向主节点发送 FULLSYNC sourceStoreId
+主节点
+  -> 为 store 创建一致备份/checkpoint
+  -> 返回备份对应的 binlogPos 和文件清单
+  -> 分块发送文件，等待每块确认
+从节点
+  -> 对目标 store 取得 X 锁
+  -> stop 并 clear 旧 store
+  -> 状态改为 REPL_TRANSFER
+  -> 接收文件到备份目录
+  -> restore/restart RocksDB
+  -> 记录快照 binlogPos
+  -> 状态改为 REPL_CONNECTED
+```
+
+binlogPos 是桥梁：它说明备份已经包含到哪条日志，恢复后只需从下一条继续。
+
+### 6.8 为什么传物理 RocksDB 文件
+
+逐 key 导出和重建会重新编码、重新写 WAL/Compaction，速度慢且 IO 放大大。checkpoint/backup 直接传 SST、manifest 等物理文件，能快速建立一致基础。
+
+但物理传输要求版本、文件完整性和恢复流程严格匹配，因此需要文件清单、大小、临时目录、确认和失败回滚。
+
+### 6.9 全量失败怎样恢复
+
+`slaveStartFullsync()` 使用 ScopeGuard。若任一步失败：
+
+1. 状态退回 REPL_CONNECT。
+2. binlogId 设为未初始化。
+3. 删除未完成备份目录。
+4. 尝试重启原 store。
+
+只有全部成功才取消 rollback 标志。这避免半文件、停掉的 store 或 TRANSFER 状态永久残留。
+
+### 6.10 增量同步握手
+
+从节点携带源 storeId、目标 storeId 和已应用 binlogPos 注册 INCRSYNC。主节点检查：
+
+- binlog 功能已启用。
+- storeId 合法且源/目标对应。
+- 请求位置没有早于最小有效 binlog。
+- 回收线程没有同时截断所需日志。
+
+双方通过 OK/PONG 握手分隔协议响应，随后主节点周期发送 binlog。注释特别说明 PONG 用于避免 OK 与第一批变长 RESP 粘在一起造成解析复杂。
+
+### 6.11 主节点怎样推送增量
+
+`masterPushRoutine()` 从从节点当前 binlogPos 之后读取一批日志，经 BlockingTcpClient 发送。若有新日志立即再次调度；暂时没有则短暂延后并按需发 heartbeat。
+
+MPovStatus 保存对端、目标 store、已发送位置、时间戳和最近发送时间。网络失败后移除该推送状态，等待从节点重连注册，而不是让失效任务永久占线程。
+
+### 6.12 从节点怎样应用
+
+从节点接收 ReplLogV2，解析其中多个 entry，在 replOnly Session/Transaction 中按 SET、DEL、range delete 等操作重放，并把主节点 binlogId 写入本地。
+
+重放不是再次执行原始 Redis 命令，而是应用已经确定的 Record 级变化。这样不会因为随机数、当前时间或命令实现差异重新计算出不同结果。
+
+### 6.13 断线重连
+
+连接中断时，本地已经成功提交的最大 binlogId仍保存在 store/Catalog 相关状态。重连携带这个位置：
+
+- 主节点还保留后续日志：继续增量追赶。
+- 请求位置早于主节点最小有效日志：共同历史断裂，只能重新全量。
+- 日志应用或网络持续异常：进入 ERR，控制线程按状态重新调度。
+
+因此 binlog 保留窗口决定允许从节点离线多久仍能增量恢复。
+
+### 6.14 heartbeat 的作用
+
+没有业务写入时不能永久沉默，否则双方无法区分“没有新数据”和“连接已经死掉”。心跳更新最后通信时间，也可以携带复制进度相关信息。
+
+心跳不代表数据绝对一致，只代表通道仍活着。是否适合故障切换还要看最后 binlog 时间、offset 差距和集群策略。
+
+### 6.15 binlog 回收
+
+binlog 无限保留会耗尽磁盘。回收线程综合：
+
+- 活跃从节点所需的最小位置。
+- 全量同步快照的保护位置。
+- 最小保留秒数和数量。
+- 已落盘/导出的日志文件进度。
+
+然后截断安全范围。注册增量与 truncate 互斥，避免刚判断日志可用就被回收。
+
+回收过早会迫使从节点全量；错误地回收到仍需要的位置则可能无法恢复一致性。回收过晚则磁盘持续增长。
+
+### 6.16 全量、增量、重连三张简图
+
+```text
+全量：slave 请求 -> master checkpoint -> 文件传输 -> slave restore -> 记住 offset
+
+增量：本地 commit -> binlog CF -> master cursor -> 网络 -> slave apply -> 更新 offset
+
+重连：读取本地 offset -> master 检查最小/最大日志 -> 可衔接则增量，否则全量
+```
+
+### 6.17 一致性边界
+
+复制是异步的：主节点 commit 并回复客户端时，从节点可能尚未应用。主故障时，如果选出落后副本，最新已确认写入可能丢失。
+
+Tendis 用 offset、时间戳、复制状态和 failover 条件降低风险，但异步复制不能凭空提供零数据丢失。业务必须理解 RPO（可接受丢多少）与 RTO（多久恢复）。
+
+### 6.18 线程池与限速
+
+全量发送、全量接收、增量推送和日志回收使用不同 WorkerPool。文件传输按批次并受 MB/s 配置限制，避免全量同步占满磁盘与网络导致前台请求失速。
+
+在 2 核 4 GB 学习机上不应同时启动大规模多 store 全量同步测试。理解状态机可以先用少量数据和单对实例验证。
+
+### 6.19 函数与对象中文速查
+
+| 名称 | 中文解释 |
+| --- | --- |
+| `ReplManager` | 管理所有 store 主从状态和任务 |
+| `StoreMeta` | 某个 store 的复制来源与持久状态 |
+| `SPovStatus` | 从节点视角的运行状态 |
+| `MPovStatus` | 主节点视角的下游推送状态 |
+| `supplyFullSync` | 主节点接受全量同步请求 |
+| `slaveStartFullsync` | 从节点执行全量接收与恢复 |
+| `registerIncrSync` | 主节点登记增量复制连接 |
+| `masterPushRoutine` | 主节点批量发送后续 binlog |
+| `slaveSyncRoutine` | 从节点按状态选择全量或增量动作 |
+| `applyRepllogV2` | 把 Record 级日志应用到本地 store |
+| `recycleBinlog` | 安全截断不再需要的旧日志 |
+| checkpoint | RocksDB 某一致时间点的物理文件集合 |
+| offset/binlogPos | 已应用的最大复制日志 ID |
+| RPO | 故障时可能丢失的数据量目标 |
+| RTO | 故障后恢复服务所需时间目标 |
+
+### 6.20 本阶段关键结论
+
+- [x] 每个 KVStore 有独立复制状态和 binlog 序列。
+- [x] 数据与对应 binlog 在本地同一事务提交。
+- [x] 全量通过一致物理备份建立基础，binlogPos 连接后续增量。
+- [x] TRANSFER 不持久化，失败后安全回到 CONNECT 重试。
+- [x] 增量从“已应用最大 ID + 1”开始。
+- [x] 从节点应用 Record 变化，不重新运行原始业务命令。
+- [x] 断线能否增量恢复取决于所需 binlog 是否仍保留。
+- [x] 回收与注册同步，避免日志检查和截断竞态。
+- [x] 异步复制存在延迟和故障数据丢失窗口。
+
+### 6.21 下一阶段衔接
+
+复制解决“一份分片有多个副本”，第 7 阶段的 Cluster 解决“16384 个分片分别属于哪个主节点”。故障转移会把复制状态足够新的从节点提升为新的 slot 所有者，迁移则会改变 slot 的节点归属。
+
+## 第 7 阶段：Cluster、Gossip、故障转移与在线迁移
+
+### 7.1 先把四个问题分开
+
+Cluster 代码复杂，是因为它同时解决：
+
+1. 成员管理：集群里有哪些节点。
+2. 数据路由：每个 slot 属于哪个主节点。
+3. 高可用：主节点失败后由哪个从节点接管。
+4. 在线迁移：slot 如何在仍有读写时从 A 搬到 B。
+
+学习时不要把 PING/PONG、MOVED、failover 和 migration 当成一条流程。它们共享集群元数据，但目标不同。
+
+### 7.2 16384 slot 是路由总表
+
+Redis key 经 CRC16 和 hash tag 规则得到 0～16383 的 slot。ClusterState 的 slot 表把每个 slot 指向一个 ClusterNode。slot 同时就是 Tendis Record 中的 chunkId。
+
+节点内部再执行 `slot % kvStoreCount` 选择本地 store。因此路由有两级：
+
+```text
+key -> slot/chunk -> 集群主节点 -> 该节点内 KVStore
+```
+
+slot 是跨节点所有权和迁移单位，KVStore 是单进程内部物理分片。
+
+### 7.3 ClusterNode 保存什么
+
+一个节点对象包含 nodeId、IP、客户端端口、cluster bus 端口、master/slave 标志、主节点引用、ping/pong 时间、configEpoch、slot bitmap、失败报告和网络 Session。
+
+它是本节点对某个集群成员的“本地认知”，不是远端节点本身。不同节点短时间内可能持有不同认知，Gossip 的任务就是让它们逐步收敛。
+
+### 7.4 MEET、PING、PONG
+
+- MEET：第一次把陌生节点引入集群，要求对方加入成员表。
+- PING：周期探活，同时携带发送者和部分其他节点状态。
+- PONG：确认可达，并传播自己的 epoch、角色、slot 和复制 offset。
+
+节点不需要每次把完整全局表广播给所有人。Gossip 在心跳中抽样传播成员信息，最终一致地扩散拓扑和故障报告。
+
+### 7.5 为什么有独立 cluster bus
+
+客户端端口传 RESP 业务命令，cluster bus 传二进制节点消息、心跳、FAIL 和选举请求。分离后内部消息不必伪装成客户端命令，也能携带固定头和 Gossip section。
+
+这仍然共享 Network/Session 的部分基础设施，但协议、连接身份和处理路径不同。
+
+### 7.6 PFAIL 与 FAIL
+
+故障检测分两层：
+
+- PFAIL：本节点主观认为对方可能失败，例如长时间没收到 PONG。
+- FAIL：多个有投票资格的主节点报告后形成客观失败结论。
+
+单节点不能轻易宣布另一个节点死亡，因为网络分区可能只隔离了观察者自己。通过多数主节点的故障报告，可减少瞬时抖动导致的误切换。
+
+### 7.7 clusterCron 做什么
+
+周期任务负责：建立/修复节点连接、选择节点发送 PING、检查 PONG 延迟、标记 PFAIL、清理过期失败报告、更新集群健康、驱动手动/自动 failover、修复复制关系和处理副本迁移。
+
+它是状态机的时钟，不是执行所有重活的单线程。网络回调接收消息，cron 根据累积状态做下一步决策。
+
+### 7.8 集群健康状态
+
+ClusterState 检查：slot 是否全部有 owner、owner 是否失败、当前节点是否处于多数分区，以及配置是否要求 full coverage。条件不满足时进入 CLUSTER_FAIL，并拒绝部分请求。
+
+这体现 CP 倾向：无法确认自己处于正确多数或 slot 无稳定 owner 时，宁可停止写入，也不让两个分区各自接受冲突数据。
+
+### 7.9 请求到错误节点
+
+命令识别出 key 后计算 slot，并调用 `clusterHandleRedirect()`：
+
+1. 集群 FAIL：返回 CLUSTERDOWN 类错误。
+2. slot 无 owner：返回未绑定错误。
+3. 当前是该主节点：继续本地锁和事务。
+4. 允许只读且当前是 owner 的从节点：只读命令可本地执行。
+5. owner 是别的节点：返回 `-MOVED slot ip:port`。
+
+客户端收到 MOVED 后应更新 slot 缓存，并把命令重新发给目标节点。服务端通常不替客户端透明转发，避免额外网络跳数和代理状态。
+
+### 7.10 MOVED 与 ASK 的概念区别
+
+MOVED 表示稳定所有权属于另一个节点，客户端应长期更新路由；ASK 通常表示迁移期间临时去目标节点试一次，客户端先发 ASKING 再发命令，不应永久修改 slot 表。
+
+当前迁移代码还有自己的 importing/migrating 状态和路由协调。阅读具体响应时以本版本分支为准，但理解“永久重定向”和“迁移临时引导”的差异非常重要。
+
+### 7.11 configEpoch 为什么存在
+
+同一个 slot 可能因故障切换或管理操作出现冲突声明。configEpoch 是配置世代号：较新的所有权声明胜过旧声明。
+
+它类似分布式系统中的逻辑版本，不是墙上时间。故障转移成功后新主节点获得更高 epoch并广播，其他节点据此接受新的 slot owner。
+
+### 7.12 自动故障转移前提
+
+从节点尝试晋升前大致检查：
+
+- 自己确实是从节点且 master 被标记 FAIL。
+- 配置没有禁止 failover。
+- 自身复制数据没有落后过久。
+- 等待与复制 offset/rank 相关的延迟，较新副本优先。
+- 上次选举没有仍在有效窗口。
+
+这不是“发现主断了立即自封为主”，否则多个从节点会同时接管。
+
+### 7.13 选举流程
+
+```text
+候选从节点等待基于数据新鲜度的延迟
+  -> 增加 currentEpoch
+  -> 广播 FAILOVER_AUTH_REQUEST
+有投票资格的主节点
+  -> 检查 epoch、主故障、自己是否已投票
+  -> 返回 FAILOVER_AUTH_ACK
+候选者获得多数票
+  -> 变为主节点
+  -> 接管旧 master 的 slots
+  -> 设置新 configEpoch
+  -> 广播 PONG/配置
+```
+
+每个 epoch 每个主节点最多投一票，避免同一轮选出两个合法新主。
+
+### 7.14 复制 offset 为什么影响候选顺序
+
+多个从节点中，复制位置更靠后的副本通常数据更新。候选延迟会考虑 rank，让更完整的副本先发起选举，减少故障切换的数据丢失。
+
+但异步复制仍不能保证零丢失。如果最新写只在故障主上、未到任何从节点，再聪明的选举也无法恢复它。
+
+### 7.15 手动 failover
+
+手动切换可让旧主与从节点协调 offset、暂停客户端写，并在数据追平后切换；FORCE 等模式会跳过部分条件。它适合维护，但强制模式风险更高。
+
+源码为手动流程保存截止时间、可开始标志和主从 offset，并在 cron 中推进或超时取消。它不是一个同步函数里瞬间完成的动作。
+
+### 7.16 在线迁移为什么是“快照 + 增量 + 短锁”
+
+如果整个迁移期间锁住 slot，大 slot 可能让业务停几分钟。若完全不锁，扫描开始后产生的新写又会漏掉。
+
+通用解法：
+
+```text
+记录起始 binlog 位置并建立 snapshot
+  -> 不长时间阻塞业务地发送 snapshot 中该 slot 数据
+  -> 根据 binlog 追赶 snapshot 期间的新写
+  -> 接近实时后短暂锁住相关 chunk
+  -> 发送最后一小段 binlog
+  -> 切换 slot 元数据
+  -> 解锁并异步清理源端旧数据
+```
+
+长阶段允许并发，只有最终一致性切点需要短锁。
+
+### 7.17 迁移发送端状态
+
+ChunkMigrateSender 依次经历：
+
+```text
+SNAPSHOT_BEGIN
+ -> SNAPSHOT_DONE
+ -> BINLOG_DONE
+ -> LASTBINLOG_DONE
+ -> SENDOVER_DONE
+ -> METACHANGE_DONE
+ -> DEL_DONE
+```
+
+外层 MigrateSendTask 还有 WAIT、START、SUCC、CLEAR、HALF、ERR，用来管理任务排队、成功、半完成和清理。
+
+### 7.18 迁移接收端状态
+
+```text
+RECEIVE_SNAPSHOT
+  -> RECEIVE_BINLOG
+  -> SUCC
+  或任何阶段进入 ERR
+```
+
+接收端按 batch 写入目标 store，之后应用过滤到相关 slot 的 repllog。任务记录重试次数和最后同步时间，超时或源节点失败时决定重连还是标错。
+
+### 7.19 snapshot 只扫描目标 slot
+
+RecordKey 以 chunkId 大端开头，SlotCursor/SlotsCursor 可以高效定位目标范围。发送端在一致 snapshot 上扫描指定 bitmap 中的 slot，并分 batch 发送，接收端把原始 Record 写入对应 store。
+
+第 4 阶段的 Record 布局在这里兑现了价值：迁移无需理解每个 Hash field 的业务，只需按 chunk 复制所有相关 Record。
+
+### 7.20 增量追赶和保护位置
+
+迁移任务保存 snapshot 起点 binlogId，并向 ReplManager 暴露 `getProtectBinlogid()`。日志回收必须保留仍有迁移任务需要的位置。
+
+发送端反复 catchup 到较新 end，最终取得 chunk 锁后发送 last binlog。这样 snapshot 后发生的 SET/DEL 不会丢失。
+
+### 7.21 为什么最后必须锁 chunk
+
+若不锁，发送“最后一条”以后仍可能马上出现新写，然后元数据切换到目标节点，这条写只留在源端。
+
+锁住 chunk 后：阻止新业务修改，确定最终 binlog 边界，发送尾部，切换 owner，再释放。锁窗口只覆盖收尾，远短于全量扫描时间。
+
+### 7.22 元数据切换顺序
+
+数据复制完成不等于迁移完成。必须让目标确认接收完成，更新 slot 所有权和 epoch，广播新状态，再让客户端按新路由访问。过早切 owner 会让目标缺数据，过晚清源则只是暂时存在副本。
+
+源码用迁移 start/end 特殊 binlog和任务 ID保存恢复线索，避免进程重启后不知道任务停在哪个阶段。
+
+### 7.23 GC 为什么独立
+
+切换 owner 后，源节点旧 Record 不能继续对外服务，但物理删除可能很重。GCManager 异步按 slot/chunk 清理；接收失败留下的脏数据也需要 GC。
+
+“逻辑所有权切换”和“物理空间回收”分开，能缩短迁移关键路径。缺点是短时间磁盘上存在不再拥有的数据，所有读取必须以 Cluster slot owner为准。
+
+### 7.24 迁移失败分类
+
+- snapshot 前失败：目标通常没有或只有少量脏数据，可重试/清理。
+- snapshot 中失败：保持旧 owner，目标脏数据由 GC 清理。
+- binlog 追赶失败：仍不能切 owner，可从保护位置重试。
+- 元数据已部分切换：进入 HALF 等状态，依靠任务记录和广播完成恢复，不能简单删除两边数据。
+- 源节点失败：若无完整目标与合法所有权，需要复制/failover 机制共同处理。
+
+因此迁移比普通复制更复杂：不仅复制数据，还改变路由权威。
+
+### 7.25 客户端向错误节点 SET 的完整流程
+
+```text
+客户端 SET key value 到节点 A
+  -> Command 元数据识别 key
+  -> CRC16 算 slot
+  -> ClusterState 查 slot owner
+  -> 若 owner=B，A 返回 MOVED slot B:port
+  -> 智能客户端更新 slot cache
+  -> 重发 SET 到 B
+  -> B 再检查集群健康和 owner
+  -> SegmentMgr 选择本地 KVStore并加锁
+  -> Transaction/Record/RocksDB 提交
+  -> B 返回 OK
+```
+
+迁移中的临时状态可能增加 ASKING/重试，但稳定态主线就是上述过程。
+
+### 7.26 常见误区
+
+- Gossip 是最终传播机制，不代表所有节点每一毫秒视图完全相同。
+- PFAIL 是主观怀疑，FAIL 才是协同确认。
+- 从节点晋升依赖选举，不是复制模块自己单方面决定。
+- slot 迁移不是复制关系切换，它改变分片 owner。
+- 数据传完不等于迁移完成，元数据切换才决定请求去哪。
+- 删除源数据应在 owner 切换后进行，且通常异步。
+
+### 7.27 函数与对象中文速查
+
+| 名称 | 中文解释 |
+| --- | --- |
+| `ClusterState` | 本节点维护的集群拓扑和 slot 权威视图 |
+| `ClusterNode` | 对一个集群成员的本地描述 |
+| `clusterCron` | 周期推进连接、心跳、失败检测和选举 |
+| `clusterHandleRedirect` | 根据 slot 判断本地执行或返回 MOVED |
+| `clusterSendPing` | 发送 PING/PONG/MEET 与 Gossip 信息 |
+| `configEpoch` | 解决配置冲突的逻辑世代号 |
+| `MigrateManager` | 组织发送端和接收端迁移任务 |
+| `ChunkMigrateSender` | 发送 snapshot、binlog 并完成切换 |
+| `ChunkMigrateReceiver` | 接收 Record batch 与后续日志 |
+| `SlotsBitmap` | 16384 位的 slot 集合 |
+| `GCManager` | 异步清理迁移旧数据/脏数据 |
+| quorum | 多数投票门槛 |
+| split brain | 网络分区后多个节点同时自认权威 |
+| failover | 从节点经选举接管失败主节点 |
+| migration | slot 数据及所有权从一个主节点移动到另一个 |
+
+### 7.28 本阶段关键结论
+
+- [x] slot/chunk 是跨节点路由与迁移单位，KVStore 是节点内部单位。
+- [x] Gossip 通过 MEET/PING/PONG 最终传播拓扑。
+- [x] PFAIL 是主观失败，FAIL 需要多数报告确认。
+- [x] 错节点稳定态返回 MOVED，由客户端更新路由并重试。
+- [x] configEpoch 解决冲突的 slot 所有权声明。
+- [x] failover 用多数投票和复制新鲜度选择新主。
+- [x] 在线迁移采用 snapshot、增量追赶、短锁收尾。
+- [x] 迁移保护 binlog 起点，防止日志被过早回收。
+- [x] 元数据切换决定新 owner，GC 延后物理清理。
+
+### 7.29 下一阶段衔接
+
+架构主线已经完整。第 8 阶段不再增加大型模块，而是学习怎样用测试、日志、GDB、perf 和一个小改动，把“看懂”转化成“能验证、能定位、能安全修改”。
+
+## 第 8 阶段：测试、性能分析与安全修改方法
+
+### 8.1 这一阶段的目标
+
+读懂源码不等于能维护项目。真正的维护能力是：先把问题变成可重复现象，找到最小相关路径，用证据定位根因，做最小修改，再用分层测试证明没有破坏已有行为。
+
+本阶段不擅自修改生产逻辑，而是给出第一次真实改动应遵循的完整方法。后续选择具体功能时，可以直接按本章执行。
+
+### 8.2 测试金字塔
+
+| 层次 | 例子 | 优点 | 局限 |
+| --- | --- | --- | --- |
+| 纯单元测试 | varint、Record、锁冲突表 | 快、定位准 | 不覆盖模块组合 |
+| 组件测试 | RocksKVStore、Command、Network | 覆盖真实依赖边界 | 环境更复杂 |
+| Redis 兼容测试 | Tcl `rr_unit/type/string` | 验证外部语义 | 定位失败较慢 |
+| 多实例集成测试 | repl、cluster、migrate | 覆盖状态机和故障 | 慢、占端口和资源 |
+| 性能/压力测试 | db_stress、perf | 发现瓶颈和竞态 | 不能替代正确性测试 |
+
+修复越靠底层，越应先跑小测试；确认局部正确后再逐步扩大范围。
+
+### 8.3 项目测试入口的真实行为
+
+`unittest.sh` 顺序运行 Record、Lock、MGL、Index、Command、Network、RocksKVStore 等单元测试。`redistest.sh` 会清理 tests/tmp、启动大量 Tcl 用例和临时服务。
+
+`testall.sh` 更激进：它把 unittest、repl_test、restore_test、cluster_test、redistest 和 Go 集成测试全部放到后台并行运行。
+
+在 2 核 4 GB、无 Swap 的服务器上直接执行 testall，可能同时拉起多个 Tendis/RocksDB 实例并争夺内存、CPU、磁盘和端口。因此本机应先跑目标测试，再跑相关 suite；完整并行测试留给资源更充足的 CI。
+
+### 8.4 低资源测试顺序
+
+```text
+一个 gtest case/filter
+  -> 所属测试二进制
+  -> 单个 Tcl 文件
+  -> 串行 repl/cluster/migrate
+  -> 高配 CI 跑 testall
+```
+
+先用 `--gtest_list_tests` 确认 suite 名。过滤器匹配 0 项时，即使退出码为 0 也不算通过；必须记录实际运行数量。
+
+### 8.5 已建立的验证基线
+
+当前构建包含 command_test、lock_test、mgl_test、record_test、rocks_kvstore_test、network_test、repl_test、cluster_test、migrate_test 等。
+
+此前实际验证包括：MGL 6 项通过；Record 和 ReplRecord 百万次随机编解码通过；WriteBatch 基本读写、Cursor 可见性和 binlog 排序通过；五种数据类型经过真实服务与 ldb_tendis 验证。
+
+这些是后续修改的基线。改 Record 要重跑 Record/RocksKVStore；改锁要重跑 MGL/Lock/Command；改复制或迁移则需隔离多实例测试。
+
+### 8.6 从测试反推接口契约
+
+阅读测试时固定回答：fixture 创建了哪些真实组件？输入覆盖哪些边界？成功之外预期什么错误码？commit 前后分别可见什么？结束时怎样停线程、释放端口和清目录？
+
+例如 WBCursorVisible 的意义不只是“Cursor 能走”，而是确认未提交 batch 能通过 WriteBatchWithIndex 叠加到基础 DB iterator。
+
+### 8.7 第一次真实修改推荐题目
+
+最适合初学者的是增加一个只读调试统计，而不是改事务或迁移协议。例如给 INFO/DEBUG 增加某个已有 atomic 计数：
+
+1. 找到计数的全部写入点和现有读取点。
+2. 写一个失败测试，证明输出当前缺字段。
+3. 只修改格式化函数，不改变核心路径。
+4. 运行目标 command_test。
+5. 启动低资源实例，用 redis-cli 验证。
+6. 检查字段名兼容性、线程安全和重置行为。
+
+这种改动小，却能练习搜索、测试、实现、运行和提交的完整闭环。
+
+### 8.8 修改前先定义验收条件
+
+用四句话写清：当前行为、期望行为、最小复现、验收条件。没有清晰验收条件，很容易在源码里越改越大。
+
+例如：“INFO 没有锁等待计数；希望指定 section 增加只读字段；两个客户端制造等待可复现非零值；command_test 与 redis-cli 均得到正确字段且原字段不变。”
+
+### 8.9 GDB 怎样用才有效
+
+断点围绕假设，而不是到处单步。分析 SET 可停在 SetCommand::run、getDbWithKeyLock、RocksTxn::setKV、RocksTxn::commit。
+
+每次记录线程名、Session ID、args、chunk/store、Record 类型、txnId/binlogId 和返回 Status。跨异步流程时查看所有线程栈，但不要一开始进入 RocksDB 所有内部模板。
+
+条件断点只停目标测试 key，可以显著降噪。实验结束后确认没有 gdb、tendisplus 和临时端口残留。
+
+### 8.10 日志、断点和指标怎样选择
+
+- 一次性对象细节：GDB。
+- 跨秒/分钟状态机：结构化日志。
+- 高频路径：计数器、采样或 perf，避免逐请求日志。
+- 偶发崩溃：core dump 和调用栈。
+- 线上不可暂停：指标、trace、日志。
+
+日志应包含 session/task/store/slot/binlog/epoch。只打印“failed”无法串起分布式时间线。
+
+### 8.11 性能分析先拆总延迟
+
+```text
+网络排队
+ + executor 队列
+ + 锁等待
+ + Record 编码
+ + RocksDB Get/Put
+ + WAL/commit
+ + 响应排队和发送
+```
+
+先用 latency、slowlog、锁统计和 RocksDB perf context 判断属于哪段，再选择工具。若瓶颈是磁盘 fsync，盯 CPU 火焰图不会得到答案。
+
+### 8.12 perf 基本方法
+
+系统已有 `/usr/bin/perf`。先用固定数据和并发建立吞吐/P99 基线，再短时间采样目标 PID，例如 20 秒，最后查看带调用栈报告。
+
+Debug 构建便于看符号，但性能不代表 Release。优化前后必须保持构建、配置、数据量、value 大小、读写比、并发和磁盘状态相同。
+
+### 8.13 判断 CPU、锁与 IO
+
+- CPU 满且热点在 encode/compare：计算或拷贝瓶颈。
+- CPU 不满但锁等待高：锁争用或粒度问题。
+- iowait 和 commit 延迟高：WAL/磁盘问题。
+- executor queue 高：线程不足或命令过慢。
+- output buffer 增长：客户端慢或网络背压。
+- compaction pending 高：写放大和后台 IO 跟不上。
+
+请求慢不等于线程少；盲目加线程可能加剧锁、内存和 IO 争用。
+
+### 8.14 性能实验需要哪些记录
+
+至少记录：构建类型、CPU/内存、block cache、线程数、数据规模、value 大小、读写比、并发、持续时间、吞吐、P50/P99 和磁盘状态。
+
+每次只改变一个主要变量。否则即使变快，也无法知道原因。
+
+### 8.15 常见 C++ 修改风险
+
+- 异步回调捕获裸 `this`，对象先析构导致 UAF。
+- Slice/string_view 指向已经释放的临时字符串。
+- 锁内执行长网络或磁盘操作。
+- 新 return 分支忘记 rollback 或清状态。
+- 修改 Record 编码却不兼容旧数据。
+- 改 RecordType 字节破坏排序和 Cursor。
+- 新线程 stop 时没有 join。
+- atomic 只保护一个字段，却误以为多个字段整体一致。
+
+改动前先画所有权和生命周期，通常比事后追 core 更省时间。
+
+### 8.16 新命令的最低测试范围
+
+覆盖正确参数、参数不足/过多、不存在 key、错误类型、TTL、重复执行、边界大小、binlog 开关和集群 key 元数据。写命令还要检查 commit 后读取、失败后无残留。
+
+实现顺序：定义语义和 RESP → 添加 Command 子类与 flags/arity/key metadata → 使用现有锁/事务 helper → 补 command_test → 补 Tcl 协议用例。
+
+### 8.17 自己评审 diff
+
+- 是否只有任务相关文件。
+- 是否改变磁盘或网络协议。
+- 错误路径是否释放锁、事务、线程、文件。
+- 日志是否泄露密码或巨大 value。
+- 新配置是否有默认值、范围、动态回调。
+- 新指标是否线程安全、命名稳定。
+- 测试是否真的命中而非 0 tests。
+- 小服务器是否出现新内存峰值。
+
+### 8.18 回归测试选择
+
+| 修改区域 | 最少应跑 |
+| --- | --- |
+| Record/varint | record_test、varint_test、rocks_kvstore_test |
+| 锁/SessionCtx | mgl_test、lock_test、相关 command_test |
+| 单命令 | 对应 command_test + 单个 Tcl 用例 |
+| 网络协议 | network_test + protocol Tcl |
+| RocksDB transaction | rocks_kvstore_test + 写命令用例 |
+| 复制 | repl_test + 小规模主从实验 |
+| Cluster/迁移 | cluster_test/migrate_test + 隔离多实例实验 |
+
+测试范围由风险决定，不是每次都在小服务器并行跑全部。
+
+### 8.19 工具中文速查
+
+| 工具 | 用途 |
+| --- | --- |
+| `rg` | 快速查定义、引用和测试 |
+| `compile_commands.json` | 让 IDE/clangd 使用真实编译参数 |
+| GDB | 断点、线程、栈和对象观察 |
+| `redis-cli` | 从协议边界验证行为 |
+| `ldb_tendis` | 停机后查看逻辑 Record 和 binlog |
+| `perf` | 采样 CPU 调用栈和热点 |
+| slowlog | 找命令层慢请求 |
+| RocksDB statistics | 观察 cache、Bloom、IO 和 compaction |
+| ASan | 发现越界、use-after-free 等内存问题 |
+| TSan | 发现数据竞争，但资源开销很大 |
+
+### 8.20 问题定位模板
+
+```text
+现象：客户端看见什么，频率多高？
+范围：单 key、单 store、单节点还是全局？
+时间线：请求、日志、状态按什么顺序变化？
+证据：错误码、线程栈、指标、binlog、磁盘状态。
+假设：最可能的三种原因是什么？
+实验：每个实验只区分一个假设。
+修复：最小变化是什么？
+验证：目标测试、相关回归、资源变化。
+```
+
+### 8.21 本阶段关键结论
+
+- [x] 测试应从小到大分层运行。
+- [x] testall 并行启动大量任务，不适合当前小服务器直接运行。
+- [x] 0 tests 不代表验证通过。
+- [x] 调试先提出假设，再选择断点、日志或指标。
+- [x] 性能问题先拆排队、锁、CPU、RocksDB 和网络。
+- [x] 优化必须有可重复基线和单变量对照。
+- [x] 第一次改动适合低风险可观测性功能，并先写测试。
+- [x] 修改后按影响模块选择回归范围。
+
+### 8.22 全部阶段总复习路线
+
+```text
+main/ServerEntry 启动组件
+  -> Network accept 和 RESP 解析
+  -> Command 注册、precheck、SET::run
+  -> slot/chunk/KVStore 路由
+  -> 多粒度 key X 锁
+  -> RecordKey/RecordValue 编码
+  -> Transaction + RocksDB WriteBatch
+  -> 数据与 binlog 原子提交
+  -> 主节点增量推送，从节点应用
+  -> Cluster 根据 slot owner 本地执行或 MOVED
+  -> 迁移时 snapshot + binlog + 短锁切换
+  -> RESP 经 NetSession 异步返回
+```
+
+如果其中一步讲不清，就回到对应阶段，只沿一个 key 重走，不要重新通读仓库。
+
+### 8.23 最终自测题
+
+1. 为什么 TCP read 次数与命令数无关？
+2. 为什么顶层 Hash 和 String 的 RecordKey 都可能是 `D`？
+3. 为什么 Hash 更新既需要 key 锁又需要事务？
+4. 为什么 binlog 和 RocksDB WAL 不能混为一谈？
+5. 为什么从节点断线太久会被迫全量同步？
+6. PFAIL 与 FAIL 有什么区别？
+7. MOVED 后由谁重发请求？
+8. 在线迁移为什么只在最后短暂锁 chunk？
+9. 删除 key 后磁盘为何不马上变小？
+10. 测试显示 PASSED 但运行 0 tests，为什么不能采信？
+
+能用自己的话回答，并在源码中指出入口函数，就已经从第一次接触项目进展到可以独立继续研究。
+
+### 8.24 后续长期学习建议
+
+以后改用问题驱动：每周选择一个真实问题，例如“Hash 大 key 删除为何慢”或“从节点重连为何全量”，完成复现、源码链路、动态证据、结论和一个小测试。
+
+把新结论继续追加到本文档对应阶段；若旧结论与动态证据冲突，保留修订说明。大型系统的理解是在可验证记录上逐渐收敛的。
